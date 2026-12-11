@@ -1,7 +1,7 @@
 import { execFile } from "node:child_process";
 import { promisify } from "node:util";
 import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-agent";
-import type { OverlayHandle, TUI } from "@earendil-works/pi-tui";
+import { HStack, type Component as TuiComponent, type OverlayHandle, type TUI } from "@earendil-works/pi-tui";
 import { gitStatus, listProjectFiles } from "./files.ts";
 import { listSessions } from "./sessions.ts";
 import { SideChatManager, type SideChatDeps } from "./sidechat.ts";
@@ -72,6 +72,62 @@ export default function sidebarExtension(pi: ExtensionAPI): void {
 		store.notify();
 	};
 
+	let splitInstalled = false;
+	let sidebarEntry: { component: TuiComponent; basis?: number | "auto"; grow?: number; shrink?: number; minSize?: number; visible?: (v: { width: number; height: number }) => boolean } | undefined;
+	let editorComponent: unknown;
+
+	const findEditorComponent = (tui: TUI): unknown => {
+		try {
+			const anyTui = tui as unknown as { layoutRoot?: unknown; children?: unknown[] };
+			const seen = new Set<unknown>();
+			const queue: unknown[] = [anyTui.layoutRoot, ...(anyTui.children ?? [])];
+			while (queue.length) {
+				const node = queue.shift();
+				if (!node || typeof node !== "object" || seen.has(node)) continue;
+				seen.add(node);
+				if (node !== (component as unknown) && typeof (node as { setText?: unknown }).setText === "function" && typeof (node as { handleInput?: unknown }).handleInput === "function") {
+					return node;
+				}
+				const n = node as { children?: unknown[]; entries?: { component?: unknown }[]; child?: unknown };
+				if (Array.isArray(n.children)) queue.push(...n.children);
+				if (Array.isArray(n.entries)) for (const e of n.entries) if (e?.component) queue.push(e.component);
+				if (n.child) queue.push(n.child);
+			}
+		} catch {}
+		return undefined;
+	};
+
+	const installSplit = (tui: TUI): boolean => {
+		if (splitInstalled) return true;
+		if (!component) return false;
+		try {
+			const anyTui = tui as unknown as {
+				layoutRoot?: TuiComponent;
+				setLayoutRoot?: (c: TuiComponent | undefined) => void;
+				terminal: { columns: number };
+			};
+			const oldRoot = anyTui.layoutRoot;
+			if (!oldRoot || typeof anyTui.setLayoutRoot !== "function") return false;
+			sidebarEntry = {
+				component,
+				basis: component.widthFor(anyTui.terminal.columns) || 56,
+				grow: 0,
+				shrink: 0,
+				minSize: 36,
+				visible: () => component?.visible === true,
+			};
+			const root = new HStack([
+				{ component: oldRoot, basis: 0, grow: 1, shrink: 1, minSize: 40 },
+				sidebarEntry,
+			]);
+			anyTui.setLayoutRoot(root);
+			splitInstalled = true;
+			return true;
+		} catch {
+			return false;
+		}
+	};
+
 	const captureTui = async (ctx: ExtensionContext): Promise<TUI | undefined> => {
 		if (capturedTui) return capturedTui;
 		try {
@@ -85,8 +141,23 @@ export default function sidebarExtension(pi: ExtensionAPI): void {
 			ctx.ui.setWidget("__pi_sidebar_probe", undefined);
 			capturedTui = tui;
 			tui.addInputListener((data) => {
-				if (!component?.visible || !overlayHandle || overlayHandle.isHidden()) return undefined;
-				if (!isFocusToggleKey(data)) return undefined;
+				if (!component?.visible || !isFocusToggleKey(data)) return undefined;
+				if (splitInstalled) {
+					try {
+						const anyTui = tui as unknown as { setFocus?: (c: unknown) => void; getFocusedComponent?: () => unknown };
+						if (component.focused) {
+							const ed = editorComponent ?? findEditorComponent(tui);
+							if (ed) { editorComponent = ed; anyTui.setFocus?.(ed); }
+							component.focused = false;
+						} else {
+							anyTui.setFocus?.(component);
+							component.focused = true;
+						}
+					} catch {}
+					component.invalidate();
+					return { consume: true };
+				}
+				if (!overlayHandle || overlayHandle.isHidden()) return undefined;
 				if (overlayHandle.isFocused()) overlayHandle.unfocus();
 				else overlayHandle.focus();
 				component.focused = overlayHandle.isFocused();
@@ -151,8 +222,12 @@ export default function sidebarExtension(pi: ExtensionAPI): void {
 				modelRegistry: ctx.modelRegistry,
 				getBranch: () => { try { return ctx.sessionManager?.getBranch?.() ?? []; } catch { return []; } },
 			};
+			try { editorComponent = ctx.ui.getEditorComponent(); } catch {}
 			const fresh = {
-				isFocused: () => overlayHandle?.isFocused() ?? false,
+				isFocused: () =>
+					splitInstalled
+						? (tui as unknown as { getFocusedComponent?: () => unknown }).getFocusedComponent?.() === component
+						: (overlayHandle?.isFocused() ?? false),
 				getTheme: () => ctx.ui.theme,
 				sidechatDeps: deps,
 				appendToEditor: (text: string) => appendToChatInput(ctx, text),
@@ -169,6 +244,28 @@ export default function sidebarExtension(pi: ExtensionAPI): void {
 			} else {
 				component.setContext(fresh);
 				component.onResume = (path) => { void ctx.switchSession(path).catch(() => {}); };
+			}
+			const canSplit = installSplit(tui);
+			if (canSplit) {
+				component.unfocusSidebar = () => {
+					try {
+						const ed = editorComponent ?? findEditorComponent(tui);
+						if (ed) { editorComponent = ed; (tui as unknown as { setFocus?: (c: unknown) => void }).setFocus?.(ed); }
+					} catch {}
+					component!.focused = false;
+				};
+				if (component.visible) {
+					component.visible = false;
+					component.focused = false;
+				} else {
+					if (sidebarEntry) sidebarEntry.basis = component.widthFor(tui.terminal.columns) || sidebarEntry.basis;
+					component.visible = true;
+					component.focused = false;
+				}
+				scheduleGit();
+				void refreshSessionsList(store.currentSessionFile);
+				try { tui.requestRender(); } catch {}
+				return;
 			}
 			if (overlayHandle && !overlayHandle.isHidden()) {
 				overlayHandle.setHidden(true);

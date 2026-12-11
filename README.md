@@ -1,8 +1,10 @@
 # pi-sidebar
 
-A right-hand sidebar overlay for [Pi](https://pi.dev), in the
-spirit of the Codex sidebar and the omp file tree. Toggle it with
-`/sidebar`; four tabs:
+A right-hand sidebar for [Pi](https://pi.dev), in the spirit of
+the Codex sidebar and the omp file tree. In fullscreen mode it
+splits the layout (chat reflows narrower beside it); elsewhere
+it docks as a non-capturing overlay. Toggle with `/sidebar`;
+four tabs:
 
 - **Files** — project tree with git status and live agent-touched
   markers (read = accent, edited = warning), syntax-highlighted
@@ -32,7 +34,9 @@ pi install npm:pi-sidebar
 
 ```
 /sidebar        open/close the sidebar
-Tab / Shift-Tab (or `[` / `]`) cycle tabs · Esc closes (or stops a side-chat reply)
+Tab / Shift-Tab (or `[` / `]`) cycle tabs · Ctrl+` / Cmd+` toggles
+sidebar focus (the main editor keeps focus while the sidebar is
+visible) · Esc unfocuses / stops a side-chat reply
 ```
 
 ## Notes
@@ -44,7 +48,8 @@ Tab / Shift-Tab (or `[` / `]`) cycle tabs · Esc closes (or stops a side-chat re
 - Side chat spawns lazily on first message, on the main session's
   model, thinking level `low`, tools limited to
   read/grep/find/ls.
-- Width: 42% of the terminal (min 42, max 76 cols); fullscreen
-  below 100 columns or via a narrow terminal.
+- Width: 42% of the terminal (min 42, max 76 cols); hidden below
+  100 columns. Clicking the sidebar focuses it; clicking the
+  main area returns focus to the editor.
 
 Part of a_z setup bundle (Zentui fork + pi-sidebar + companions).

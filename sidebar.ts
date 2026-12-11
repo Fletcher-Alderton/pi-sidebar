@@ -40,11 +40,8 @@ const TABS: { id: SidebarTab; label: string }[] = [
 function fg(theme: Theme, token: string, text: string): string {
 	try { return (theme as unknown as { fg: (c: string, t: string) => string }).fg(token, text); } catch { return text; }
 }
-const ACCENT_BLUE = "#3b82f6";
-function acc(_theme: Theme, text: string): string {
-	const hex = ACCENT_BLUE.replace("#", "");
-	const r = parseInt(hex.slice(0, 2), 16), g = parseInt(hex.slice(2, 4), 16), b = parseInt(hex.slice(4, 6), 16);
-	return `\x1b[38;2;${r};${g};${b}m${text}\x1b[39m`;
+function acc(theme: Theme, text: string): string {
+	return fg(theme, "accent", text);
 }
 function boldOf(theme: Theme, text: string): string {
 	try { return theme.bold(text); } catch { return text; }
@@ -204,7 +201,7 @@ export class SidebarComponent implements Component {
 		const totalH = Math.max(12, this.tui.terminal.rows || 40);
 		const innerW = Math.max(10, width - 2);
 		const contentW = Math.max(8, innerW - 2);
-		const contentH = Math.max(4, totalH - 4);
+		const contentH = Math.max(4, totalH - 3);
 		this.lastContentH = contentH;
 		const bc = (t: string) => acc(theme, t);
 		const running = [...this.store.subagents.values()].filter((s) => s.status === "running").length;
@@ -213,16 +210,32 @@ export class SidebarComponent implements Component {
 			return t.id === this.tab ? boldOf(theme, acc(theme, label)) : fg(theme, "muted", label);
 		});
 		const tabsLine = tabLabels.join(fg(theme, "muted", " · "));
-		const top = fit(`${bc("╭─ ")}Sidebar ${bc("─".repeat(Math.max(0, innerW - 10)))}${bc("╮")}`, width);
-		const tabRow = `${bc("│")} ${fit(tabsLine, contentW - 2)} ${bc("│")}`;
+		const topHead = `${bc("╭─ ")}${tabsLine}${bc(" ")}`;
+		const topRest = Math.max(1, innerW - visibleWidth(topHead));
+		const top = `${topHead}${bc("─".repeat(topRest))}${bc("╮")}`;
 		const content = this.renderTab(theme, contentW, contentH);
 		while (content.length < contentH) content.push("");
 		const hint = this.hintLine(theme);
 		const hintRow = `${bc("│")} ${fit(hint, contentW - 2)} ${bc("│")}`;
 		const bottom = `${bc("╰")}${bc("─".repeat(Math.max(0, width - 2)))}${bc("╯")}`;
-		const rows = [top, tabRow, ...content.slice(0, contentH).map((l) => `${bc("│")} ${l.includes("\x1b_G") || l.includes("\x1bP") ? l : fit(l, contentW - 2)} ${bc("│")}`), hintRow, bottom];
+		const rows = [
+			top,
+			...content.slice(0, contentH).map((l) => {
+				// Image lines carry graphics escapes: appending the right
+				// border corrupts their width accounting, so skip it there.
+				if (l.includes("\x1b_G") || l.includes("\x1bP")) return `${bc("│")} ${l}`;
+				return `${bc("│")} ${fit(l, contentW - 2)} ${bc("│")}`;
+			}),
+			hintRow,
+			bottom,
+		];
 		while (rows.length < totalH) rows.splice(rows.length - 1, 0, `${bc("│")} ${" ".repeat(Math.max(0, contentW - 2))} ${bc("│")}`);
 		return rows.slice(0, totalH);
+	}
+
+	widthFor(totalWidth: number): number {
+		if (totalWidth < 100) return 0;
+		return Math.min(Math.max(42, Math.min(76, Math.round(totalWidth * 0.42))), totalWidth - 40);
 	}
 
 	private effectiveFocused(): boolean {
@@ -476,9 +489,9 @@ export class SidebarComponent implements Component {
 		}
 		if ((event.type !== "click" && event.type !== "press") || event.button !== "left") return undefined;
 		this.focused = true;
-		if (event.y === 1) {
+		if (event.y === 0) {
 			const running = [...this.store.subagents.values()].filter((x) => x.status === "running").length;
-			let x = 2;
+			let x = 3;
 			for (const t of TABS) {
 				const label = t.id === "subagents" && running > 0 ? `Sub-agents (${running})` : t.label;
 				const w = visibleWidth(label);
@@ -488,7 +501,7 @@ export class SidebarComponent implements Component {
 			this.refresh();
 			return { focus: true, handled: true, render: true };
 		}
-		const cy = event.y - 2;
+		const cy = event.y - 1;
 		if (cy >= 0) {
 			if (this.tab === "files") {
 				if (this.preview) {
