@@ -5,7 +5,7 @@ import { HStack, type Component as TuiComponent, type OverlayHandle, type TUI } 
 import { gitStatus, listProjectFiles } from "./files.ts";
 import { listSessions } from "./sessions.ts";
 import { SideChatManager, type SideChatDeps } from "./sidechat.ts";
-import { SidebarComponent } from "./sidebar.ts";
+import { FullscreenImageComponent, SidebarComponent } from "./sidebar.ts";
 import { SidebarStore, type SubagentSnapshot } from "./store.ts";
 
 const execFileAsync = promisify(execFile);
@@ -264,6 +264,32 @@ export default function sidebarExtension(pi: ExtensionAPI): void {
 				component.setContext(fresh);
 				component.onResume = (path) => { void ctx.switchSession(path).catch(() => {}); };
 			}
+
+			component.onFullscreenImage = (rel, absPath) => {
+				const wasVisible = component!.visible;
+				if (splitInstalled) {
+					component!.visible = false;
+				} else {
+					overlayHandle?.setHidden(true);
+				}
+				let fsHandle: OverlayHandle | undefined;
+				const fsComp = new FullscreenImageComponent({
+					tui,
+					getTheme: () => ctx.ui.theme,
+					absPath,
+					rel,
+					done: () => {
+						fsHandle?.hide();
+						if (wasVisible) {
+							if (splitInstalled) component!.visible = true;
+							else overlayHandle?.setHidden(false);
+						}
+						try { tui.requestRender(); } catch {}
+					},
+				});
+				fsHandle = tui.showOverlay(fsComp, { anchor: "top-left", width: "100%", maxHeight: "100%", margin: 0 });
+			};
+
 			const canSplit = installSplit(tui);
 			if (canSplit) {
 				component.unfocusSidebar = () => {

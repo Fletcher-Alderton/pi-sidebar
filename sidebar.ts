@@ -80,6 +80,9 @@ interface PreviewState {
 	truncated: boolean;
 	image?: Image;
 	halfblock?: string[];
+	pdf?: { pages: number; page: number };
+	video?: { duration: number; time: number; playing: boolean };
+	absPath?: string;
 	md?: { comp: Markdown; width: number; lines: readonly string[]; plain: string[] };
 	rendered?: string[];
 	hscroll: number;
@@ -189,6 +192,86 @@ async function loadHalfblock(absPath: string, cols: number, maxRows: number): Pr
 	return lines;
 }
 
+const execFileP = promisify(execFile);
+
+async function loadImageBuffer(abs: string, mime: string): Promise<{ buf: Buffer; mime: string; abs: string }> {
+	let buf = await readFile(abs);
+	let useMime = mime;
+	let useAbs = abs;
+	if (mime !== "image/png") {
+		try {
+			const dir = join(tmpdir(), "pi-sidebar-img");
+			await mkdir(dir, { recursive: true });
+			const key = createHash("sha1").update(`${abs}:${buf.length}`).digest("hex").slice(0, 16);
+			const out = join(dir, `${key}.png`);
+			await execFileP("sips", ["-s", "format", "png", abs, "--out", out], { timeout: 20000 });
+			buf = await readFile(out);
+			useMime = "image/png";
+			useAbs = out;
+		} catch {}
+	}
+	return { buf, mime: useMime, abs: useAbs };
+}
+
+async function pdfPageCount(abs: string): Promise<number> {
+	try {
+		const { stdout } = await execFileP("pdfinfo", [abs], { timeout: 10000 });
+		const m = /Pages:\s*(\d+)/.exec(stdout);
+		if (m) return Math.max(1, Number(m[1]));
+	} catch {}
+	return 1;
+}
+
+async function renderPdfPage(abs: string, page1: number, pages: number): Promise<string> {
+	const dir = join(tmpdir(), "pi-sidebar-img", `pdf-${createHash("sha1").update(abs).digest("hex").slice(0, 12)}`);
+	await mkdir(dir, { recursive: true });
+	const pad = String(Math.max(1, pages)).length;
+	const expected = join(dir, `pg-${String(page1).padStart(pad, "0")}.png`);
+	try { await readFile(expected); return expected; } catch {}
+	try {
+		await execFileP("pdftoppm", ["-png", "-r", "110", "-f", String(page1), "-l", String(page1), abs, join(dir, "pg")], { timeout: 30000 });
+		return expected;
+	} catch {
+		// Fallback: sips renders the first page only.
+		await execFileP("sips", ["-s", "format", "png", abs, "--out", expected], { timeout: 20000 });
+		return expected;
+	}
+}
+
+function toMarkdownTable(rows: string[][]): string {
+	const cols = Math.max(...rows.map((r) => r.length), 1);
+	const esc = (v: string) => (v ?? "").replaceAll("|", "\\|").replace(/\s*\n\s*/g, " ").trim();
+	const numeric = (c: number) => rows.every((r) => { const t = (r[c] ?? "").trim(); return t === "" || /^-?[0-9][0-9,.]*$/.test(t); });
+	const head = `| ${Array.from({ length: cols }, (_, c) => esc(rows[0]?.[c] ?? "")).join(" | ")} |`;
+	const sep = `| ${Array.from({ length: cols }, (_, c) => (numeric(c) ? "---:" : "---")).join(" | ")} |`;
+	const body = rows.slice(1).map((r) => `| ${Array.from({ length: cols }, (_, c) => esc(r[c] ?? "")).join(" | ")} |`);
+	return [head, sep, ...body].join("\n");
+}
+
+const VIDEO_EXTS = new Set(["mov", "mp4", "m4v", "webm", "mkv", "avi", "mpg", "mpeg"]);
+
+async function probeVideoDuration(abs: string): Promise<number> {
+	try {
+		const { stdout } = await execFileP("ffprobe", ["-v", "error", "-show_entries", "format=duration", "-of", "csv=p=0", abs], { timeout: 10000 });
+		const n = Number.parseFloat(stdout.trim());
+		return Number.isFinite(n) && n > 0 ? n : 0;
+	} catch { return 0; }
+}
+
+async function renderVideoFrame(abs: string, timeSec: number): Promise<string> {
+	const dir = join(tmpdir(), "pi-sidebar-img", `vid-${createHash("sha1").update(abs).digest("hex").slice(0, 12)}`);
+	await mkdir(dir, { recursive: true });
+	const out = join(dir, `f${Math.round(timeSec * 4)}.png`);
+	try { await readFile(out); return out; } catch {}
+	await execFileP("ffmpeg", ["-ss", timeSec.toFixed(2), "-i", abs, "-frames:v", "1", "-y", out], { timeout: 25000 });
+	return out;
+}
+
+function fmtTc(sec: number): string {
+	const s = Math.max(0, Math.floor(sec));
+	return `${Math.floor(s / 60)}:${String(s % 60).padStart(2, "0")}`;
+}
+
 export interface SidebarOptions {
 	tui: TUI;
 	getTheme: () => Theme;
@@ -212,6 +295,7 @@ export class SidebarComponent implements Component {
 	onResume: ((path: string) => void) | undefined;
 	private isFocusedFn: (() => boolean) | undefined;
 	unfocusSidebar: (() => void) | undefined;
+	onFullscreenImage: ((rel: string, absPath: string) => void) | undefined;
 	private readonly store: SidebarStore;
 	private readonly sidechat: SideChatManager;
 	private readonly deps: SideChatDeps;
@@ -231,6 +315,7 @@ export class SidebarComponent implements Component {
 	private previewLoading = false;
 	private findActive = false;
 	private findText = "";
+	private videoTimer: ReturnType<typeof setInterval> | undefined;
 	private subCursor = 0;
 	private resumeCursor = 0;
 	private sideInput = "";
@@ -275,7 +360,13 @@ export class SidebarComponent implements Component {
 		try { this.tui.requestRender(); } catch {}
 	}
 
+	private stopVideoPlayback(): void {
+		if (this.videoTimer) { clearInterval(this.videoTimer); this.videoTimer = undefined; }
+		if (this.preview?.video) this.preview.video.playing = false;
+	}
+
 	private finish(): void {
+		this.stopVideoPlayback();
 		// Split mode: closing the sidebar just hides it; the component instance
 		// (and side-chat session) lives on for the next toggle.
 		this.visible = false;
@@ -387,7 +478,11 @@ export class SidebarComponent implements Component {
 		if (this.preview) {
 			const p = this.preview;
 			if (p.image || p.halfblock) {
-				const head = `${acc(theme, p.rel)}${fg(theme, "muted", " (image)")}`;
+				const head = p.pdf
+					? `${acc(theme, p.rel)}${fg(theme, "muted", ` · page ${p.pdf.page + 1}/${p.pdf.pages}`)}`
+					: p.video
+						? `${acc(theme, p.rel)}${fg(theme, "muted", ` · ${fmtTc(p.video.time)} / ${fmtTc(p.video.duration)}${p.video.playing ? " · playing" : " · space plays"}`)}`
+						: `${acc(theme, p.rel)}${fg(theme, "muted", " (image)")}`;
 				let imgLines: readonly string[] = p.halfblock ?? [];
 				if (p.image) { try { imgLines = p.image.render(w); } catch {} }
 				const avail = Math.max(1, h - 1);
@@ -546,7 +641,7 @@ export class SidebarComponent implements Component {
 		if (!data || isKeyRelease(data) || this.disposed) return;
 		if (matchesKey(data, "escape")) {
 			if (this.tab === "files" && this.findActive) { this.findActive = false; this.refresh(); return; }
-			if (this.tab === "files" && this.preview) { this.preview = undefined; this.refresh(); return; }
+			if (this.tab === "files" && this.preview) { this.stopVideoPlayback(); this.preview = undefined; this.refresh(); return; }
 			if (this.tab === "sidechat" && this.sidechat.generating) { void this.sidechat.abort(); return; }
 			this.focused = false;
 			try { this.unfocusSidebar?.(); } catch {}
@@ -644,6 +739,7 @@ export class SidebarComponent implements Component {
 	}
 
 	private cycleTab(dir: 1 | -1): void {
+		this.stopVideoPlayback();
 		const idx = TABS.findIndex((t) => t.id === this.tab);
 		this.tab = TABS[(idx + dir + TABS.length) % TABS.length].id;
 		this.refresh();
@@ -687,45 +783,86 @@ export class SidebarComponent implements Component {
 		this.refresh();
 	}
 
+	private async attachImage(rel: string, buf: Buffer, mime: string, absForHalfblock: string): Promise<void> {
+		const theme = this.getTheme();
+		const image = new Image(buf.toString("base64"), mime, { fallbackColor: (t) => fg(theme, "muted", t) }, { maxWidthCells: 200, maxHeightCells: Math.max(4, this.lastContentH) });
+		let nativeLines: readonly string[] = [];
+		try { nativeLines = image.render(60); } catch {}
+		const nativeOk = nativeLines.length > 0 && !nativeLines.some((l) => l.includes("[Image:"));
+		let halfblock: string[] | undefined;
+		if (!nativeOk) {
+			try {
+				const cols = Math.max(20, Math.min(64, Math.round((this.tui.terminal.columns || 120) * 0.42) - 4));
+				halfblock = await loadHalfblock(absForHalfblock, cols, Math.max(6, this.lastContentH - 2));
+			} catch {}
+		}
+		if (this.disposed) return;
+		const pdf = this.preview?.pdf;
+		const video = this.preview?.video;
+		const page = pdf?.page ?? 0;
+		this.preview = { rel, highlighted: [], plainLines: [], scroll: 0, cursorLine: page, truncated: buf.length > 4 * 1024 * 1024, image: nativeOk ? image : undefined, halfblock, hscroll: 0, pdf, video, absPath: absForHalfblock };
+		this.previewLoading = false;
+		this.refresh();
+	}
+
+	private async loadPdfPage(abs: string, page0: number): Promise<void> {
+		const pages = this.preview?.pdf?.pages ?? 1;
+		const page = Math.max(0, Math.min(pages - 1, page0));
+		if (this.preview?.pdf) this.preview.pdf.page = page;
+		try {
+			const pngPath = await renderPdfPage(abs, page + 1, pages);
+			const buf = await readFile(pngPath);
+			const rel = this.preview?.rel ?? abs;
+			await this.attachImage(rel, buf, "image/png", pngPath);
+		} catch {
+			this.previewLoading = false;
+			this.refresh();
+		}
+	}
+
+	private async loadVideoFrame(abs: string, timeSec: number): Promise<void> {
+		try {
+			const pngPath = await renderVideoFrame(abs, timeSec);
+			const buf = await readFile(pngPath);
+			const rel = this.preview?.rel ?? abs;
+			await this.attachImage(rel, buf, "image/png", pngPath);
+		} catch {
+			this.previewLoading = false;
+			this.refresh();
+		}
+	}
+
 	private openPreview(rel: string): void {
 		const mime = imageMime(rel);
 		this.previewLoading = true;
 		this.refresh();
+		const ext0 = rel.split(".").pop()?.toLowerCase() ?? "";
+		this.stopVideoPlayback();
+		if (VIDEO_EXTS.has(ext0)) {
+			void (async () => {
+				const abs = join(this.store.cwd, rel);
+				const duration = await probeVideoDuration(abs);
+				if (this.disposed) return;
+				this.preview = { rel, highlighted: [], plainLines: [], scroll: 0, cursorLine: 0, truncated: false, hscroll: 0, video: { duration, time: 0, playing: false } };
+				await this.loadVideoFrame(abs, 0);
+			})().catch(() => { this.previewLoading = false; this.refresh(); });
+			return;
+		}
+		if (ext0 === "pdf") {
+			void (async () => {
+				const abs = join(this.store.cwd, rel);
+				const pages = await pdfPageCount(abs);
+				if (this.disposed) return;
+				this.preview = { rel, highlighted: [], plainLines: [], scroll: 0, cursorLine: 0, truncated: false, hscroll: 0, pdf: { pages, page: 0 } };
+				await this.loadPdfPage(abs, 0);
+			})().catch(() => { this.previewLoading = false; this.refresh(); });
+			return;
+		}
 		if (mime) {
 			void (async () => {
 				const abs = join(this.store.cwd, rel);
-				let buf = await readFile(abs);
-				let useMime = mime;
-				if (mime !== "image/png") {
-					// Kitty terminals accept PNG only; many terminals need a
-					// transcode for webp/jpeg. macOS sips is always available here.
-					try {
-						const dir = join(tmpdir(), "pi-sidebar-img");
-						await mkdir(dir, { recursive: true });
-						const key = createHash("sha1").update(`${abs}:${buf.length}`).digest("hex").slice(0, 16);
-						const out = join(dir, `${key}.png`);
-						await promisify(execFile)("sips", ["-s", "format", "png", abs, "--out", out], { timeout: 15000 });
-						buf = await readFile(out);
-						useMime = "image/png";
-					} catch {}
-				}
-				if (this.disposed) return;
-				const theme = this.getTheme();
-				const image = new Image(buf.toString("base64"), useMime, { fallbackColor: (t) => fg(theme, "muted", t) }, { maxWidthCells: 200, maxHeightCells: Math.max(4, this.lastContentH) });
-				let nativeLines: readonly string[] = [];
-				try { nativeLines = image.render(60); } catch {}
-				const nativeOk = nativeLines.length > 0 && !nativeLines.some((l) => l.includes("[Image:"));
-				let halfblock: string[] | undefined;
-				if (!nativeOk) {
-					try {
-						const cols = Math.max(20, Math.min(64, Math.round((this.tui.terminal.columns || 120) * 0.42) - 4));
-						halfblock = await loadHalfblock(abs, cols, Math.max(6, this.lastContentH - 2));
-					} catch {}
-				}
-				if (this.disposed) return;
-				this.preview = { rel, highlighted: [], plainLines: [], scroll: 0, cursorLine: 0, truncated: buf.length > 4 * 1024 * 1024, image: nativeOk ? image : undefined, halfblock, hscroll: 0 };
-				this.previewLoading = false;
-				this.refresh();
+				const loaded = await loadImageBuffer(abs, mime);
+				await this.attachImage(rel, loaded.buf, loaded.mime, loaded.abs);
 			})().catch(() => { this.previewLoading = false; this.refresh(); });
 			return;
 		}
@@ -740,10 +877,9 @@ export class SidebarComponent implements Component {
 				const comp = new Markdown(doc.plainLines.join("\n"), 0, 0, getMarkdownTheme());
 				this.preview = { rel, highlighted: doc.plainLines, plainLines: doc.plainLines, scroll: 0, cursorLine: 0, truncated: doc.truncated, hscroll: 0, md: { comp, width: -1, lines: [], plain: [] } };
 			} else if (ext === "csv" || ext === "tsv") {
-				const theme2 = this.getTheme();
 				const rowsData = ext === "tsv" ? doc.plainLines.map((l) => l.split("\t")) : parseCsv(doc.plainLines.join("\n"));
-				const parsed = csvLinesFromRows(rowsData, theme2);
-				this.preview = { rel, highlighted: parsed.lines, plainLines: parsed.plain, scroll: 0, cursorLine: 0, truncated: doc.truncated, hscroll: 0, rendered: parsed.lines };
+				const comp = new Markdown(toMarkdownTable(rowsData), 0, 0, getMarkdownTheme());
+				this.preview = { rel, highlighted: doc.plainLines, plainLines: doc.plainLines, scroll: 0, cursorLine: 0, truncated: doc.truncated, hscroll: 0, md: { comp, width: -1, lines: [], plain: [] } };
 			} else {
 				this.preview = { rel, highlighted, plainLines: doc.plainLines, scroll: 0, cursorLine: 0, truncated: doc.truncated, hscroll: 0 };
 			}
@@ -764,7 +900,64 @@ export class SidebarComponent implements Component {
 	private handlePreviewInput(data: string): void {
 		const p = this.preview;
 		if (!p) return;
+		if (p.video) {
+			const abs = join(this.store.cwd, p.rel);
+			const dur = p.video.duration;
+			const seek = (t: number) => {
+				const nt = dur > 0 ? Math.max(0, Math.min(dur, t)) : Math.max(0, t);
+				p.video!.time = nt;
+				void this.loadVideoFrame(abs, nt);
+			};
+			if (data === " ") {
+				if (p.video.playing) {
+					this.stopVideoPlayback();
+				} else {
+					p.video.playing = true;
+					this.videoTimer = setInterval(() => {
+						const cur = this.preview?.video;
+						if (!cur || !cur.playing) { this.stopVideoPlayback(); return; }
+						const nt = cur.time + 0.25;
+						if (cur.duration > 0 && nt >= cur.duration) {
+							cur.time = cur.duration;
+							this.stopVideoPlayback();
+							void this.loadVideoFrame(abs, cur.time);
+						} else {
+							cur.time = nt;
+							void this.loadVideoFrame(abs, nt);
+						}
+						this.refresh();
+					}, 250);
+					this.videoTimer.unref?.();
+				}
+			}
+			else if (matchesKey(data, "down") || data === "j" || matchesKey(data, "right") || data === "l") seek(p.video.time + 1);
+			else if (matchesKey(data, "up") || data === "k" || matchesKey(data, "left") || data === "h") seek(p.video.time - 1);
+			else if (data === "g" || matchesKey(data, "home")) seek(0);
+			else if (data === "G" || matchesKey(data, "end")) seek(dur);
+			else if (data === "f" && p.absPath) this.onFullscreenImage?.(p.rel, p.absPath);
+			else if (data === "a") { this.appendSideInput(`@${p.rel}#t=${Math.round(p.video.time)}s `); this.tab = "sidechat"; }
+			else if (data === "m") this.appendToEditor(`@${p.rel}#t=${Math.round(p.video.time)}s`);
+			this.refresh();
+			return;
+		}
+		if (p.pdf) {
+			const abs = join(this.store.cwd, p.rel);
+			const gotoPage = (np: number) => {
+				const clamped = Math.max(0, Math.min(p.pdf!.pages - 1, np));
+				if (clamped !== p.pdf!.page) { this.previewLoading = true; void this.loadPdfPage(abs, clamped); }
+			};
+			if (matchesKey(data, "down") || data === "j" || data === "n") gotoPage(p.pdf.page + 1);
+			else if (matchesKey(data, "up") || data === "k" || data === "p") gotoPage(p.pdf.page - 1);
+			else if (data === "g" || matchesKey(data, "home")) gotoPage(0);
+			else if (data === "G" || matchesKey(data, "end")) gotoPage(p.pdf.pages - 1);
+			else if (data === "f" && p.absPath) this.onFullscreenImage?.(p.rel, p.absPath);
+			else if (data === "a") { this.appendSideInput(`@${p.rel}#page=${p.pdf.page + 1} `); this.tab = "sidechat"; }
+			else if (data === "m") this.appendToEditor(`@${p.rel}#page=${p.pdf.page + 1}`);
+			this.refresh();
+			return;
+		}
 		if (p.image || p.halfblock) {
+			if (data === "f" && p.absPath) { this.onFullscreenImage?.(p.rel, p.absPath); this.refresh(); return; }
 			const page = Math.max(1, this.lastContentH - 2);
 			if (matchesKey(data, "up") || data === "k") p.scroll = Math.max(0, p.scroll - 1);
 			else if (matchesKey(data, "down") || data === "j") p.scroll += 1;
@@ -861,5 +1054,80 @@ export class SidebarComponent implements Component {
 			this.sideCursor = at + [...clean].length;
 			this.refresh();
 		}
+	}
+}
+
+/** Full-terminal image viewer shown as an overlay from the Files preview (`f`). */
+export class FullscreenImageComponent implements Component {
+	private readonly tui: TUI;
+	private readonly getTheme: () => Theme;
+	private readonly doneFn: () => void;
+	private readonly rel: string;
+	private readonly absPath: string;
+	private image: Image | undefined;
+	private halfblock: string[] | undefined;
+	private failed = false;
+	private scroll = 0;
+	private disposed = false;
+
+	constructor(opts: { tui: TUI; getTheme: () => Theme; absPath: string; rel: string; done: () => void }) {
+		this.tui = opts.tui;
+		this.getTheme = opts.getTheme;
+		this.doneFn = opts.done;
+		this.rel = opts.rel;
+		this.absPath = opts.absPath;
+		void this.load();
+	}
+
+	private async load(): Promise<void> {
+		try {
+			const mime = imageMime(this.absPath) ?? "image/png";
+			const loaded = await loadImageBuffer(this.absPath, mime === "application/pdf" ? "image/png" : mime);
+			if (this.disposed) return;
+			const theme = this.getTheme();
+			const image = new Image(loaded.buf.toString("base64"), loaded.mime, { fallbackColor: (t) => fg(theme, "muted", t) }, { maxWidthCells: 400, maxHeightCells: 200 });
+			let nativeLines: readonly string[] = [];
+			try { nativeLines = image.render(100); } catch {}
+			const nativeOk = nativeLines.length > 0 && !nativeLines.some((l) => l.includes("[Image:"));
+			if (nativeOk) this.image = image;
+			else {
+				const cols = Math.max(20, (this.tui.terminal.columns || 120) - 4);
+				const rows = Math.max(6, (this.tui.terminal.rows || 40) - 3);
+				this.halfblock = await loadHalfblock(loaded.abs, cols, rows);
+			}
+		} catch {
+			this.failed = true;
+		}
+		try { this.tui.requestRender(); } catch {}
+	}
+
+	invalidate(): void { try { this.tui.requestRender(); } catch {} }
+
+	render(width: number): string[] {
+		const theme = this.getTheme();
+		const height = Math.max(6, this.tui.terminal.rows || 40);
+		const head = `${acc(theme, this.rel)}${fg(theme, "muted", " · f/esc close · j/k scroll")}`;
+		let lines: readonly string[] = [];
+		if (this.failed) lines = [fg(theme, "error", "could not load image")];
+		else if (this.image) { try { lines = this.image.render(width); } catch {} }
+		else if (this.halfblock) lines = this.halfblock;
+		else lines = [fg(theme, "muted", "loading image…")];
+		const avail = Math.max(1, height - 1);
+		this.scroll = Math.max(0, Math.min(this.scroll, Math.max(0, lines.length - avail)));
+		return [head, ...lines.slice(this.scroll, this.scroll + avail)];
+	}
+
+	handleInput(data: string): void {
+		if (!data || isKeyRelease(data) || this.disposed) return;
+		if (matchesKey(data, "escape") || data === "q" || data === "f" || matchesKey(data, "enter")) {
+			this.disposed = true;
+			this.doneFn();
+			return;
+		}
+		if (matchesKey(data, "down") || data === "j") this.scroll += 3;
+		else if (matchesKey(data, "up") || data === "k") this.scroll = Math.max(0, this.scroll - 3);
+		else if (matchesKey(data, "pageDown") || data === " ") this.scroll += 20;
+		else if (matchesKey(data, "pageUp") || data === "b") this.scroll = Math.max(0, this.scroll - 20);
+		try { this.tui.requestRender(); } catch {}
 	}
 }
