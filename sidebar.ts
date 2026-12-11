@@ -26,6 +26,7 @@ import {
 } from "@earendil-works/pi-tui";
 import { buildRows, loadPreview, type FileRow } from "./files.ts";
 import { fmtAgo, fmtSize } from "./sessions.ts";
+import { SEXTANT_GLYPHS } from "./sextant-map.ts";
 import { SideChatManager, type SideChatDeps } from "./sidechat.ts";
 import type { SidebarStore } from "./store.ts";
 
@@ -145,7 +146,7 @@ function csvLinesFromRows(allRows: string[][], theme: Theme): { lines: string[];
 	return { lines, plain: lines.map((l) => l.replace(/\x1b\[[0-9;]*m/g, "")) };
 }
 
-async function loadHalfblock(absPath: string, cols: number, maxRows: number): Promise<string[]> {
+async function loadSextantBlocks(absPath: string, cols: number, maxRows: number): Promise<string[]> {
 	const run = promisify(execFile);
 	const dimOut = await run("sips", ["-g", "pixelWidth", "-g", "pixelHeight", absPath], { timeout: 10000 });
 	const wM = /pixelWidth:\s*(\d+)/.exec(dimOut.stdout);
@@ -153,13 +154,14 @@ async function loadHalfblock(absPath: string, cols: number, maxRows: number): Pr
 	const iw = wM ? Number(wM[1]) : 0;
 	const ih = hM ? Number(hM[1]) : 0;
 	if (!iw || !ih) throw new Error("no dimensions");
-	const maxPxH = Math.max(2, maxRows * 2);
-	const scale = Math.min(cols / iw, maxPxH / ih);
-	const outW = Math.max(1, Math.round(iw * scale));
-	const outH = Math.max(2, Math.round(ih * scale / 2) * 2);
+	const boxW = Math.max(2, cols * 2);
+	const boxH = Math.max(3, maxRows * 3);
+	const scale = Math.min(boxW / iw, boxH / ih);
+	const outW = Math.max(2, Math.round(iw * scale));
+	const outH = Math.max(3, Math.round(ih * scale));
 	const dir = join(tmpdir(), "pi-sidebar-img");
 	await mkdir(dir, { recursive: true });
-	const bmpPath = join(dir, `hb-${createHash("sha1").update(`${absPath}:${outW}x${outH}`).digest("hex").slice(0, 16)}.bmp`);
+	const bmpPath = join(dir, `sx-${createHash("sha1").update(`${absPath}:${outW}x${outH}`).digest("hex").slice(0, 16)}.bmp`);
 	await run("sips", ["-s", "format", "bmp", "-z", String(outH), String(outW), absPath, "--out", bmpPath], { timeout: 20000 });
 	const buf = await readFile(bmpPath);
 	const dataOff = buf.readUInt32LE(10);
@@ -173,20 +175,42 @@ async function loadHalfblock(absPath: string, cols: number, maxRows: number): Pr
 	const px = (x: number, y: number): [number, number, number] => {
 		const sy = topDown ? y : height - 1 - y;
 		const o = dataOff + sy * stride + x * (bpp / 8);
-		return [buf[o + 2] ?? 0, buf[o + 1] ?? 0, buf[o] ?? 0]; // R,G,B from BGR(A)
+		return [buf[o + 2] ?? 0, buf[o + 1] ?? 0, buf[o] ?? 0];
 	};
+	const dist2 = (a: [number, number, number], b: [number, number, number]) =>
+		(a[0] - b[0]) ** 2 + (a[1] - b[1]) ** 2 + (a[2] - b[2]) ** 2;
 	const lines: string[] = [];
-	for (let y = 0; y + 1 < height; y += 2) {
+	const cellRows = Math.ceil(outH / 3);
+	for (let cy = 0; cy < cellRows; cy++) {
 		let line = "";
-		for (let x = 0; x < width; x++) {
-			const t = px(x, y), b = px(x, y + 1);
-			line += `\x1b[38;2;${t[0]};${t[1]};${t[2]};48;2;${b[0]};${b[1]};${b[2]}m▀`;
+		for (let cx = 0; cx * 2 < width; cx++) {
+			const subs: [number, number, number][] = [];
+			for (let sy = 0; sy < 3; sy++) for (let sx = 0; sx < 2; sx++) {
+				subs.push(px(Math.min(width - 1, cx * 2 + sx), Math.min(height - 1, cy * 3 + sy)));
+			}
+			const uniq = new Map<string, [number, number, number]>();
+			for (const c of subs) uniq.set(c.join(","), c);
+			const colors = [...uniq.values()];
+			let best: { fg: [number, number, number]; bg: [number, number, number]; mask: number; err: number } | undefined;
+			if (colors.length === 1) {
+				best = { fg: colors[0], bg: colors[0], mask: 63, err: 0 };
+			} else {
+				for (const fgC of colors) for (const bgC of colors) {
+					if (fgC === bgC) continue;
+					let mask = 0;
+					let err = 0;
+					subs.forEach((c, i) => {
+						const df = dist2(c, fgC), db = dist2(c, bgC);
+						if (df <= db) { mask |= 1 << i; err += df; } else err += db;
+					});
+					if (!mask) err = Number.POSITIVE_INFINITY;
+					if (!best || err < best.err) best = { fg: fgC, bg: bgC, mask, err };
+				}
+			}
+			if (!best) continue;
+			const glyph = SEXTANT_GLYPHS[best.mask] ?? "█";
+			line += `\x1b[38;2;${best.fg[0]};${best.fg[1]};${best.fg[2]};48;2;${best.bg[0]};${best.bg[1]};${best.bg[2]}m${glyph}`;
 		}
-		lines.push(line + "\x1b[0m");
-	}
-	if (height % 2 === 1) {
-		let line = "";
-		for (let x = 0; x < width; x++) { const t = px(x, height - 1); line += `\x1b[38;2;${t[0]};${t[1]};${t[2]}m▀`; }
 		lines.push(line + "\x1b[0m");
 	}
 	return lines;
@@ -438,7 +462,11 @@ export class SidebarComponent implements Component {
 		if (!this.effectiveFocused()) return `${k("ctrl+`")} sidebar focus · ${k("/sidebar")} toggle`;
 		if (this.tab === "files") {
 			return this.preview
-				? (this.findActive ? `${k("enter")} find · ${k("esc")} done` : `${k("↑↓")} line · ${k("←→")} scroll · ${k("/")} find · ${k("a")} side · ${k("esc")} back`)
+				? this.findActive
+					? `${k("enter")} find · ${k("esc")} done`
+					: this.preview.image || this.preview.halfblock || this.preview.pdf || this.preview.video
+						? `${k("↑↓")} move · ${k("f")} full · ${k("o")} open · ${k("a")} side · ${k("esc")} back`
+						: `${k("↑↓")} line · ${k("←→")} scroll · ${k("/")} find · ${k("a")} side · ${k("esc")} back`
 				: `${k("↑↓")} move · ${k("enter")} open · ${k("a")} side · ${k("m")} main · ${k("r")} refresh`;
 		}
 		if (this.tab === "subagents") return `${k("↑↓/jk")} select · ${k("tab")} switch · ${k("esc")} close`;
@@ -793,7 +821,7 @@ export class SidebarComponent implements Component {
 		if (!nativeOk) {
 			try {
 				const cols = Math.max(20, Math.min(160, Math.round((this.tui.terminal.columns || 120) * 0.42) - 4));
-				halfblock = await loadHalfblock(absForHalfblock, cols, Math.max(6, this.lastContentH - 2));
+				halfblock = await loadSextantBlocks(absForHalfblock, cols, Math.max(6, this.lastContentH - 2));
 			} catch {}
 		}
 		if (this.disposed) return;
@@ -905,6 +933,10 @@ export class SidebarComponent implements Component {
 		p.cursorLine = next;
 	}
 
+	private openExternal(absPath: string): void {
+		try { void promisify(execFile)("open", [absPath]).catch(() => {}); } catch {}
+	}
+
 	private handlePreviewInput(data: string): void {
 		const p = this.preview;
 		if (!p) return;
@@ -943,6 +975,7 @@ export class SidebarComponent implements Component {
 			else if (data === "g" || matchesKey(data, "home")) seek(0);
 			else if (data === "G" || matchesKey(data, "end")) seek(dur);
 			else if (data === "f" && p.absPath) this.onFullscreenImage?.(p.rel, p.absPath);
+			else if (data === "o") this.openExternal(join(this.store.cwd, p.rel));
 			else if (data === "a") { this.appendSideInput(`@${p.rel}#t=${Math.round(p.video.time)}s `); this.tab = "sidechat"; }
 			else if (data === "m") this.appendToEditor(`@${p.rel}#t=${Math.round(p.video.time)}s`);
 			this.refresh();
@@ -959,12 +992,14 @@ export class SidebarComponent implements Component {
 			else if (data === "g" || matchesKey(data, "home")) gotoPage(0);
 			else if (data === "G" || matchesKey(data, "end")) gotoPage(p.pdf.pages - 1);
 			else if (data === "f" && p.absPath) this.onFullscreenImage?.(p.rel, p.absPath);
+			else if (data === "o") this.openExternal(join(this.store.cwd, p.rel));
 			else if (data === "a") { this.appendSideInput(`@${p.rel}#page=${p.pdf.page + 1} `); this.tab = "sidechat"; }
 			else if (data === "m") this.appendToEditor(`@${p.rel}#page=${p.pdf.page + 1}`);
 			this.refresh();
 			return;
 		}
 		if (p.image || p.halfblock) {
+			if (data === "o") { this.openExternal(join(this.store.cwd, p.rel)); this.refresh(); return; }
 			if (data === "f" && p.absPath) { this.onFullscreenImage?.(p.rel, p.absPath); this.refresh(); return; }
 			const page = Math.max(1, this.lastContentH - 2);
 			if (matchesKey(data, "up") || data === "k") p.scroll = Math.max(0, p.scroll - 1);
@@ -1101,7 +1136,7 @@ export class FullscreenImageComponent implements Component {
 			else {
 				const cols = Math.max(20, (this.tui.terminal.columns || 120) - 4);
 				const rows = Math.max(6, (this.tui.terminal.rows || 40) - 3);
-				this.halfblock = await loadHalfblock(loaded.abs, cols, rows);
+				this.halfblock = await loadSextantBlocks(loaded.abs, cols, rows);
 			}
 		} catch {
 			this.failed = true;
