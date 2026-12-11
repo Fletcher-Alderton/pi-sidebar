@@ -6,7 +6,9 @@ spirit of the Codex sidebar and the omp file tree. Toggle it with
 
 - **Files** — project tree with git status and live agent-touched
   markers (read = accent, edited = warning), syntax-highlighted
-  preview. `a` sends a file/range reference to the side chat,
+  preview with horizontal scrolling, `/` find (`n`/`N` to cycle),
+  and inline image preview on graphics-capable terminals.
+  `a` sends a file/range reference to the side chat,
   `m` appends it to the main editor.
 - **Sub-agents** — live list of workers launched through a
   subagents extension that emits `subagent:changed` events
@@ -30,7 +32,7 @@ pi install npm:pi-sidebar
 
 ```
 /sidebar        open/close the sidebar
-Tab / Shift-Tab cycle tabs · Esc closes (or stops a side-chat reply)
+Tab / Shift-Tab (or `[` / `]`) cycle tabs · Esc closes (or stops a side-chat reply)
 ```
 
 ## Notes

@@ -1,3 +1,4 @@
+import { readFile } from "node:fs/promises";
 import { join } from "node:path";
 import {
 	getLanguageFromPath,
@@ -9,6 +10,8 @@ import {
 	matchesKey,
 	truncateToWidth,
 	visibleWidth,
+	Image,
+	sliceByColumn,
 	wrapTextWithAnsi,
 	type Component,
 	type KeybindingsManager,
@@ -65,6 +68,17 @@ interface PreviewState {
 	scroll: number;
 	cursorLine: number;
 	truncated: boolean;
+	image?: Image;
+	hscroll: number;
+}
+
+const IMAGE_MIME: Record<string, string> = {
+	png: "image/png", jpg: "image/jpeg", jpeg: "image/jpeg", gif: "image/gif",
+	webp: "image/webp", bmp: "image/bmp", avif: "image/avif", svg: "image/svg+xml",
+};
+function imageMime(rel: string): string | undefined {
+	const ext = rel.split(".").pop()?.toLowerCase() ?? "";
+	return IMAGE_MIME[ext];
 }
 
 export interface SidebarOptions {
@@ -100,6 +114,8 @@ export class SidebarComponent implements Component {
 	private filesScroll = 0;
 	private preview: PreviewState | undefined;
 	private previewLoading = false;
+	private findActive = false;
+	private findText = "";
 	private subCursor = 0;
 	private resumeCursor = 0;
 	private sideInput = "";
@@ -164,7 +180,7 @@ export class SidebarComponent implements Component {
 		const hint = this.hintLine(theme);
 		const hintRow = `${bc("│")} ${fit(hint, contentW - 2)} ${bc("│")}`;
 		const bottom = `${bc("╰")}${bc("─".repeat(Math.max(0, width - 2)))}${bc("╯")}`;
-		const rows = [top, tabRow, ...content.slice(0, contentH).map((l) => `${bc("│")} ${fit(l, contentW - 2)} ${bc("│")}`), hintRow, bottom];
+		const rows = [top, tabRow, ...content.slice(0, contentH).map((l) => `${bc("│")} ${l.includes("\x1b_G") || l.includes("\x1bP") ? l : fit(l, contentW - 2)} ${bc("│")}`), hintRow, bottom];
 		while (rows.length < totalH) rows.splice(rows.length - 1, 0, `${bc("│")} ${" ".repeat(Math.max(0, contentW - 2))} ${bc("│")}`);
 		return rows.slice(0, totalH);
 	}
@@ -173,7 +189,7 @@ export class SidebarComponent implements Component {
 		const k = (s: string) => fg(theme, "accent", s);
 		if (this.tab === "files") {
 			return this.preview
-				? `${k("↑↓")} line · ${k("a")} side · ${k("m")} main · ${k("esc")} back`
+				? (this.findActive ? `${k("enter")} find · ${k("esc")} done` : `${k("↑↓")} line · ${k("←→")} scroll · ${k("/")} find · ${k("a")} side · ${k("esc")} back`)
 				: `${k("↑↓")} move · ${k("enter")} open · ${k("a")} side · ${k("m")} main · ${k("r")} refresh`;
 		}
 		if (this.tab === "subagents") return `${k("↑↓/jk")} select · ${k("tab")} switch · ${k("esc")} close`;
@@ -212,7 +228,14 @@ export class SidebarComponent implements Component {
 		if (this.previewLoading) return [fg(theme, "muted", "loading…")];
 		if (this.preview) {
 			const p = this.preview;
-			const head = `${fg(theme, "accent", p.rel)}${p.truncated ? fg(theme, "muted", " (truncated)") : ""}`;
+			if (p.image) {
+				const head = `${fg(theme, "accent", p.rel)}${fg(theme, "muted", " (image)")}`;
+				let imgLines: readonly string[] = [];
+				try { imgLines = p.image.render(w); } catch {}
+				return [head, ...imgLines.slice(0, Math.max(1, h - 1))];
+			}
+			const findSuffix = this.findActive || this.findText ? fg(theme, "accent", ` /${this.findText}`) : "";
+			const head = `${fg(theme, "accent", p.rel)}${p.truncated ? fg(theme, "muted", " (truncated)") : ""}${findSuffix}`;
 			const linesAvailable = Math.max(1, h - 1);
 			p.scroll = Math.min(p.scroll, Math.max(0, p.plainLines.length - linesAvailable));
 			if (p.cursorLine < p.scroll) p.scroll = p.cursorLine;
@@ -222,7 +245,8 @@ export class SidebarComponent implements Component {
 			for (let i = p.scroll; i < Math.min(p.plainLines.length, p.scroll + linesAvailable); i++) {
 				const marker = i === p.cursorLine ? fg(theme, "accent", "›") : " ";
 				const num = fg(theme, "muted", String(i + 1).padStart(numW));
-				const text = p.highlighted[i] ?? p.plainLines[i] ?? "";
+				const rawText = p.highlighted[i] ?? p.plainLines[i] ?? "";
+				const text = p.hscroll > 0 ? sliceByColumn(rawText, p.hscroll, p.hscroll + w) : rawText;
 				const row = `${marker}${num} ${text}`;
 				out.push(i === p.cursorLine ? bgOf(theme, "selectedBg", fit(row, w)) : row);
 			}
@@ -351,6 +375,7 @@ export class SidebarComponent implements Component {
 	handleInput(data: string): void {
 		if (!data || isKeyRelease(data) || this.disposed) return;
 		if (matchesKey(data, "escape")) {
+			if (this.tab === "files" && this.findActive) { this.findActive = false; this.refresh(); return; }
 			if (this.tab === "files" && this.preview) { this.preview = undefined; this.refresh(); return; }
 			if (this.tab === "sidechat" && this.sidechat.generating) { void this.sidechat.abort(); return; }
 			this.finish();
@@ -361,8 +386,12 @@ export class SidebarComponent implements Component {
 			this.finish();
 			return;
 		}
+		if (data === "\x1b[Z" || data === "\x1b[27;2;9~" || matchesKey(data, "shift+tab")) { this.cycleTab(-1); return; }
 		if (data === "\t" || matchesKey(data, "tab")) { this.cycleTab(1); return; }
-		if (data === "\x1b[Z") { this.cycleTab(-1); return; }
+		if ((data === "[" || data === "]") && this.tab !== "sidechat" && !(this.tab === "files" && this.findActive)) {
+			this.cycleTab(data === "]" ? 1 : -1);
+			return;
+		}
 		if (matchesKey(data, "ctrl+r") || data === "\x12") {
 			if (this.tab === "sidechat") void this.sidechat.refreshContext(this.deps);
 			else if (this.tab === "resume") this.refreshSessions();
@@ -420,23 +449,61 @@ export class SidebarComponent implements Component {
 	}
 
 	private openPreview(rel: string): void {
+		const mime = imageMime(rel);
 		this.previewLoading = true;
 		this.refresh();
+		if (mime) {
+			void readFile(join(this.store.cwd, rel)).then((buf) => {
+				if (this.disposed) return;
+				const theme = this.getTheme();
+				const image = new Image(buf.toString("base64"), mime, { fallbackColor: (t) => fg(theme, "muted", t) }, { maxWidthCells: 200, maxHeightCells: Math.max(4, this.lastContentH) });
+				this.preview = { rel, highlighted: [], plainLines: [], scroll: 0, cursorLine: 0, truncated: buf.length > 4 * 1024 * 1024, image, hscroll: 0 };
+				this.previewLoading = false;
+				this.refresh();
+			}).catch(() => { this.previewLoading = false; this.refresh(); });
+			return;
+		}
 		void loadPreview(join(this.store.cwd, rel)).then((doc) => {
 			if (this.disposed) return;
 			const lang = getLanguageFromPath(doc.path);
 			let highlighted: string[] = doc.plainLines;
 			try { highlighted = highlightCode(doc.plainLines.join("\n"), lang); } catch {}
 			if (highlighted.length !== doc.plainLines.length) highlighted = doc.plainLines;
-			this.preview = { rel, highlighted, plainLines: doc.plainLines, scroll: 0, cursorLine: 0, truncated: doc.truncated };
+			this.preview = { rel, highlighted, plainLines: doc.plainLines, scroll: 0, cursorLine: 0, truncated: doc.truncated, hscroll: 0 };
 			this.previewLoading = false;
 			this.refresh();
 		});
 	}
 
+	private jumpFind(p: PreviewState, dir: 1 | -1): void {
+		if (!this.findText) return;
+		const hits: number[] = [];
+		p.plainLines.forEach((l, i) => { if (l.includes(this.findText)) hits.push(i); });
+		if (!hits.length) return;
+		const next = dir > 0 ? hits.find((h) => h > p.cursorLine) ?? hits[0] : [...hits].reverse().find((h) => h < p.cursorLine) ?? hits[hits.length - 1];
+		p.cursorLine = next;
+	}
+
 	private handlePreviewInput(data: string): void {
 		const p = this.preview;
-		if (!p) return;
+		if (!p || p.image) return;
+		if (this.findActive) {
+			if (matchesKey(data, "enter") || data === "\r" || data === "\n") {
+				this.findActive = false;
+				this.jumpFind(p, 1);
+			} else if (data === "\x7f" || data === "\x08") {
+				this.findText = [...this.findText].slice(0, -1).join("");
+			} else if (!data.startsWith("\x1b") && [...data].every((c) => c.codePointAt(0)! >= 0x20)) {
+				this.findText += data.replace(/[\r\n]+/g, " ");
+			}
+			this.refresh();
+			return;
+		}
+		if (matchesKey(data, "right")) { p.hscroll += 4; this.refresh(); return; }
+		if (matchesKey(data, "left")) { p.hscroll = Math.max(0, p.hscroll - 4); this.refresh(); return; }
+		if (data === "/") { this.findActive = true; this.findText = ""; this.refresh(); return; }
+		if (data === "n") { this.jumpFind(p, 1); this.refresh(); return; }
+		if (data === "N") { this.jumpFind(p, -1); this.refresh(); return; }
 		const page = Math.max(1, this.lastContentH - 2);
 		if (matchesKey(data, "up") || data === "k") p.cursorLine = this.moveCursor(p.cursorLine, -1, Math.max(1, p.plainLines.length));
 		else if (matchesKey(data, "down") || data === "j") p.cursorLine = this.moveCursor(p.cursorLine, 1, Math.max(1, p.plainLines.length));
