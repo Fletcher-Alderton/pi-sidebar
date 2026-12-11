@@ -1,0 +1,509 @@
+import { join } from "node:path";
+import {
+	getLanguageFromPath,
+	highlightCode,
+	type Theme,
+} from "@earendil-works/pi-coding-agent";
+import {
+	isKeyRelease,
+	matchesKey,
+	truncateToWidth,
+	visibleWidth,
+	wrapTextWithAnsi,
+	type Component,
+	type KeybindingsManager,
+	type TUI,
+} from "@earendil-works/pi-tui";
+import { buildRows, loadPreview, type FileRow } from "./files.ts";
+import { fmtAgo, fmtSize } from "./sessions.ts";
+import { SideChatManager, type SideChatDeps } from "./sidechat.ts";
+import type { SidebarStore } from "./store.ts";
+
+export type SidebarTab = "files" | "subagents" | "sidechat" | "resume";
+export type SidebarResult = { action: "resume"; path: string } | undefined;
+
+const TABS: { id: SidebarTab; label: string }[] = [
+	{ id: "files", label: "Files" },
+	{ id: "subagents", label: "Sub-agents" },
+	{ id: "sidechat", label: "Side chat" },
+	{ id: "resume", label: "Resume" },
+];
+
+function fg(theme: Theme, token: string, text: string): string {
+	try { return (theme as unknown as { fg: (c: string, t: string) => string }).fg(token, text); } catch { return text; }
+}
+function boldOf(theme: Theme, text: string): string {
+	try { return theme.bold(text); } catch { return text; }
+}
+function bgOf(theme: Theme, token: string, text: string): string {
+	try { return (theme as unknown as { bg: (c: string, t: string) => string }).bg(token, text); } catch { return text; }
+}
+function fit(line: string, width: number): string {
+	if (visibleWidth(line) > width) return truncateToWidth(line, width, "");
+	return line + " ".repeat(Math.max(0, width - visibleWidth(line)));
+}
+function wrapPlain(text: string, width: number): string[] {
+	if (width < 8) return [truncateToWidth(text, width, "")];
+	const out: string[] = [];
+	for (const para of text.split("\n")) {
+		if (!para) { out.push(""); continue; }
+		out.push(...wrapTextWithAnsi(para, width).map((l) => l.replace(/\x1b\[[0-9;]*m/g, "")));
+	}
+	return out.length ? out : [""];
+}
+function fmtElapsed(ms: number): string {
+	const s = Math.max(0, Math.floor(ms / 1000));
+	if (s < 60) return `${s}s`;
+	if (s < 3600) return `${Math.floor(s / 60)}m${String(s % 60).padStart(2, "0")}s`;
+	return `${Math.floor(s / 3600)}h${String(Math.floor((s % 3600) / 60)).padStart(2, "0")}m`;
+}
+
+interface PreviewState {
+	rel: string;
+	highlighted: string[];
+	plainLines: string[];
+	scroll: number;
+	cursorLine: number;
+	truncated: boolean;
+}
+
+export interface SidebarOptions {
+	tui: TUI;
+	getTheme: () => Theme;
+	keybindings: KeybindingsManager;
+	done: (result: SidebarResult) => void;
+	store: SidebarStore;
+	sidechat: SideChatManager;
+	sidechatDeps: SideChatDeps;
+	appendToEditor: (text: string) => void;
+	refreshFiles: () => void;
+	refreshSessions: () => void;
+}
+
+export class SidebarComponent implements Component {
+	private readonly tui: TUI;
+	private readonly getTheme: () => Theme;
+	private readonly keybindings: KeybindingsManager;
+	private readonly doneFn: (result: SidebarResult) => void;
+	private readonly store: SidebarStore;
+	private readonly sidechat: SideChatManager;
+	private readonly deps: SideChatDeps;
+	private readonly appendToEditor: (text: string) => void;
+	private readonly refreshFiles: () => void;
+	private readonly refreshSessions: () => void;
+	private tab: SidebarTab = "files";
+	private disposed = false;
+	private unsubscribe: (() => void) | undefined;
+	private timer: ReturnType<typeof setInterval> | undefined;
+	private expanded = new Set<string>();
+	private filesCursor = 0;
+	private filesScroll = 0;
+	private preview: PreviewState | undefined;
+	private previewLoading = false;
+	private subCursor = 0;
+	private resumeCursor = 0;
+	private sideInput = "";
+	private sideCursor = 0;
+	private lastContentH = 20;
+	private rowsCache: FileRow[] = [];
+	private rowsForFiles: string[] = [];
+
+	constructor(opts: SidebarOptions) {
+		this.tui = opts.tui;
+		this.getTheme = opts.getTheme;
+		this.keybindings = opts.keybindings;
+		this.doneFn = opts.done;
+		this.store = opts.store;
+		this.sidechat = opts.sidechat;
+		this.deps = opts.sidechatDeps;
+		this.appendToEditor = opts.appendToEditor;
+		this.refreshFiles = opts.refreshFiles;
+		this.refreshSessions = opts.refreshSessions;
+		this.unsubscribe = this.store.subscribe(() => this.refresh());
+		this.sidechat.setListener(() => this.refresh());
+		this.timer = setInterval(() => this.refresh(), 1000);
+		this.timer.unref?.();
+		this.refreshFiles();
+		this.refreshSessions();
+	}
+
+	invalidate(): void { this.refresh(); }
+
+	private refresh(): void {
+		if (this.disposed) return;
+		try { this.tui.requestRender(); } catch {}
+	}
+
+	private finish(result?: SidebarResult): void {
+		if (this.disposed) return;
+		this.disposed = true;
+		if (this.timer) clearInterval(this.timer);
+		this.unsubscribe?.();
+		this.sidechat.setListener(undefined);
+		this.doneFn(result);
+	}
+
+	render(width: number): string[] {
+		const theme = this.getTheme();
+		const totalH = Math.max(12, this.tui.terminal.rows || 40);
+		const innerW = Math.max(10, width - 2);
+		const contentW = Math.max(8, innerW - 2);
+		const contentH = Math.max(4, totalH - 4);
+		this.lastContentH = contentH;
+		const bc = (t: string) => fg(theme, "accent", t);
+		const running = [...this.store.subagents.values()].filter((s) => s.status === "running").length;
+		const tabLabels = TABS.map((t) => {
+			const label = t.id === "subagents" && running > 0 ? `Sub-agents (${running})` : t.label;
+			return t.id === this.tab ? boldOf(theme, fg(theme, "accent", label)) : fg(theme, "muted", label);
+		});
+		const tabsLine = tabLabels.join(fg(theme, "muted", " · "));
+		const top = fit(`${bc("╭─ ")}Sidebar ${bc("─".repeat(Math.max(0, innerW - 10)))}${bc("╮")}`, width);
+		const tabRow = `${bc("│")} ${fit(tabsLine, contentW - 2)} ${bc("│")}`;
+		const content = this.renderTab(theme, contentW, contentH);
+		while (content.length < contentH) content.push("");
+		const hint = this.hintLine(theme);
+		const hintRow = `${bc("│")} ${fit(hint, contentW - 2)} ${bc("│")}`;
+		const bottom = `${bc("╰")}${bc("─".repeat(Math.max(0, width - 2)))}${bc("╯")}`;
+		const rows = [top, tabRow, ...content.slice(0, contentH).map((l) => `${bc("│")} ${fit(l, contentW - 2)} ${bc("│")}`), hintRow, bottom];
+		while (rows.length < totalH) rows.splice(rows.length - 1, 0, `${bc("│")} ${" ".repeat(Math.max(0, contentW - 2))} ${bc("│")}`);
+		return rows.slice(0, totalH);
+	}
+
+	private hintLine(theme: Theme): string {
+		const k = (s: string) => fg(theme, "accent", s);
+		if (this.tab === "files") {
+			return this.preview
+				? `${k("↑↓")} line · ${k("a")} side · ${k("m")} main · ${k("esc")} back`
+				: `${k("↑↓")} move · ${k("enter")} open · ${k("a")} side · ${k("m")} main · ${k("r")} refresh`;
+		}
+		if (this.tab === "subagents") return `${k("↑↓/jk")} select · ${k("tab")} switch · ${k("esc")} close`;
+		if (this.tab === "sidechat") return this.sidechat.generating ? `${k("esc")} stop · ${k("tab")} switch` : `${k("enter")} send · ${k("ctrl+r")} refresh · ${k("tab")} switch`;
+		return `${k("↑↓/jk")} select · ${k("enter")} resume · ${k("r")} refresh · ${k("esc")} close`;
+	}
+
+	private renderTab(theme: Theme, w: number, h: number): string[] {
+		if (this.tab === "files") return this.renderFiles(theme, w, h);
+		if (this.tab === "subagents") return this.renderSubagents(theme, w, h);
+		if (this.tab === "sidechat") return this.renderSidechat(theme, w, h);
+		return this.renderResume(theme, w, h);
+	}
+
+	private visibleRows(): FileRow[] {
+		const files = this.store.treeFiles;
+		if (files !== this.rowsForFiles) {
+			this.rowsForFiles = files;
+			this.rowsCache = buildRows(files);
+			// Expand top-level dirs by default.
+			for (const r of this.rowsCache) if (r.isDir && r.depth === 0) this.expanded.add(r.rel);
+		}
+		return this.rowsCache.filter((r) => {
+			if (!r.isDir) {
+				const parts = r.rel.split("/");
+				for (let i = 1; i < parts.length; i++) if (!this.expanded.has(parts.slice(0, i).join("/"))) return false;
+				return true;
+			}
+			const parts = r.rel.split("/");
+			for (let i = 1; i < parts.length; i++) if (!this.expanded.has(parts.slice(0, i).join("/"))) return false;
+			return true;
+		});
+	}
+
+	private renderFiles(theme: Theme, w: number, h: number): string[] {
+		if (this.previewLoading) return [fg(theme, "muted", "loading…")];
+		if (this.preview) {
+			const p = this.preview;
+			const head = `${fg(theme, "accent", p.rel)}${p.truncated ? fg(theme, "muted", " (truncated)") : ""}`;
+			const linesAvailable = Math.max(1, h - 1);
+			p.scroll = Math.min(p.scroll, Math.max(0, p.plainLines.length - linesAvailable));
+			if (p.cursorLine < p.scroll) p.scroll = p.cursorLine;
+			if (p.cursorLine >= p.scroll + linesAvailable) p.scroll = p.cursorLine - linesAvailable + 1;
+			const out = [head];
+			const numW = String(p.plainLines.length).length;
+			for (let i = p.scroll; i < Math.min(p.plainLines.length, p.scroll + linesAvailable); i++) {
+				const marker = i === p.cursorLine ? fg(theme, "accent", "›") : " ";
+				const num = fg(theme, "muted", String(i + 1).padStart(numW));
+				const text = p.highlighted[i] ?? p.plainLines[i] ?? "";
+				const row = `${marker}${num} ${text}`;
+				out.push(i === p.cursorLine ? bgOf(theme, "selectedBg", fit(row, w)) : row);
+			}
+			return out;
+		}
+		if (!this.store.treeLoaded) return [fg(theme, "muted", "loading files…")];
+		const rows = this.visibleRows();
+		if (!rows.length) return [fg(theme, "muted", "no files found")];
+		this.filesCursor = Math.min(this.filesCursor, rows.length - 1);
+		if (this.filesCursor < this.filesScroll) this.filesScroll = this.filesCursor;
+		if (this.filesCursor >= this.filesScroll + h) this.filesScroll = this.filesCursor - h + 1;
+		const gitMark = (code: string | undefined): string => {
+			if (!code) return "";
+			if (code.includes("D")) return fg(theme, "error", " D");
+			if (code.includes("R")) return fg(theme, "accent", " R");
+			if (code.includes("A")) return fg(theme, "success", " A");
+			if (code.includes("M")) return fg(theme, "warning", " M");
+			if (code.includes("?")) return fg(theme, "muted", " ?");
+			return "";
+		};
+		const out: string[] = [];
+		for (let i = this.filesScroll; i < Math.min(rows.length, this.filesScroll + h); i++) {
+			const r = rows[i];
+			const indent = "  ".repeat(r.depth);
+			const exp = r.isDir ? (this.expanded.has(r.rel) ? "▾ " : "▸ ") : "  ";
+			const touched = this.store.touched.get(r.rel);
+			const touchTag = touched === "edited" ? fg(theme, "warning", " edited") : touched === "read" ? fg(theme, "accent", " read") : "";
+			const git = gitMark(this.store.git.get(r.rel) ?? (r.isDir ? undefined : undefined));
+			const name = r.isDir ? boldOf(theme, fg(theme, "accent", r.name)) : r.name;
+			const row = `${indent}${exp}${name}${git}${touchTag}`;
+			out.push(i === this.filesCursor ? bgOf(theme, "selectedBg", fit(row, w)) : row);
+		}
+		return out;
+	}
+
+	private renderSubagents(theme: Theme, w: number, h: number): string[] {
+		const list = [...this.store.subagents.values()].sort((a, b) => b.ts - a.ts);
+		if (!list.length) {
+			return [
+				fg(theme, "muted", "No sub-agents yet."),
+				fg(theme, "muted", "Launch one with launch_subagent — it appears here live"),
+				fg(theme, "muted", "(requires the subagents extension event patch)."),
+			];
+		}
+		this.subCursor = Math.min(this.subCursor, list.length - 1);
+		const statusGlyph = (status: string): string => {
+			if (status === "running") return fg(theme, "accent", "●");
+			if (status === "succeeded") return fg(theme, "success", "✓");
+			if (status === "failed") return fg(theme, "error", "✗");
+			return fg(theme, "muted", "■");
+		};
+		const listH = Math.max(1, Math.min(list.length, Math.floor(h * 0.45)));
+		const out: string[] = [];
+		for (let i = 0; i < listH; i++) {
+			const s = list[i];
+			const elapsed = s.elapsedMs === undefined ? "" : fmtElapsed(s.status === "running" ? s.elapsedMs + Math.max(0, Date.now() - s.ts) : s.elapsedMs);
+			const model = (s.model ?? "").split("/").pop() ?? "";
+			const row = `${statusGlyph(s.status)} ${s.name} ${fg(theme, "muted", `${model} · ${s.level ?? ""} · ${elapsed}`)}`;
+			out.push(i === this.subCursor ? bgOf(theme, "selectedBg", fit(row, w)) : row);
+		}
+		const sel = list[this.subCursor];
+		if (sel && out.length < h) {
+			out.push(fg(theme, "muted", "─".repeat(Math.min(w, 24))));
+			if (sel.prompt) for (const l of wrapPlain(sel.prompt, w).slice(0, 4)) { if (out.length >= h) break; out.push(fg(theme, "muted", l)); }
+			const body = sel.error ? fg(theme, "error", sel.error) : sel.finalOutput ?? (sel.status === "running" ? "(running…)" : "(no output)");
+			for (const l of wrapPlain(body, w)) { if (out.length >= h) break; out.push(l); }
+		}
+		return out;
+	}
+
+	private renderResume(theme: Theme, w: number, h: number): string[] {
+		const sessions = this.store.sessions;
+		if (!sessions.length) {
+			return [fg(theme, "muted", this.store.sessionsLoaded ? "No sessions for this folder yet." : "loading sessions…")];
+		}
+		this.resumeCursor = Math.min(this.resumeCursor, sessions.length - 1);
+		const out: string[] = [];
+		let scrollStart = 0;
+		if (this.resumeCursor >= this.filesScrollResume(h)) scrollStart = this.resumeCursor - h + 1;
+		for (let i = scrollStart; i < Math.min(sessions.length, scrollStart + h); i++) {
+			const s = sessions[i];
+			const dot = s.current ? fg(theme, "accent", "●") : fg(theme, "muted", "○");
+			const meta = fg(theme, "muted", ` · ${fmtAgo(s.mtime)} · ${s.messages} msgs · ${fmtSize(s.size)}`);
+			const row = `${dot} ${s.name}${meta}`;
+			out.push(i === this.resumeCursor ? bgOf(theme, "selectedBg", fit(row, w)) : row);
+		}
+		return out;
+	}
+
+	private filesScrollResume(contentH: number): number { return contentH; }
+
+	private renderSidechat(theme: Theme, w: number, h: number): string[] {
+		const header = `${fg(theme, "accent", "side")}${fg(theme, "muted", ` · ${this.sidechat.modelLabel || this.deps.model ? `${this.deps.model?.provider ?? ""}/${this.deps.model?.id ?? ""}` : "model"} · ctx ${this.sidechat.contextMessages} msgs`)}${this.sidechat.generating ? fg(theme, "accent", " · running…") : ""}`;
+		const bodyH = Math.max(1, h - 2);
+		const rendered: string[] = [];
+		for (const line of this.sidechat.lines) {
+			const prefix = line.role === "you" ? "you › " : line.role === "sys" ? "sys · " : "side › ";
+			const wrapped = wrapPlain(line.text, Math.max(8, w - prefix.length));
+			wrapped.forEach((wl, wi) => {
+				const p = wi === 0 ? prefix : " ".repeat(prefix.length);
+				const colored = line.role === "you" ? fg(theme, "accent", p) + wl : line.role === "sys" ? fg(theme, "muted", p + wl) : p + wl;
+				rendered.push(colored);
+			});
+		}
+		if (this.sidechat.partial) {
+			const wrapped = wrapPlain(this.sidechat.partial, Math.max(8, w - 7));
+			wrapped.forEach((wl, wi) => rendered.push(wi === 0 ? `side › ${wl}▌` : `       ${wl}`));
+		}
+		if (!rendered.length) {
+			rendered.push(fg(theme, "muted", "Ask about the main session — e.g. “what has it changed so far?”"));
+			rendered.push(fg(theme, "muted", "First message starts the side agent with the current transcript as context."));
+		}
+		const shown = rendered.slice(-bodyH);
+		while (shown.length < bodyH) shown.unshift("");
+		shown.push(header);
+		const chars = [...this.sideInput];
+		const cur = Math.min(this.sideCursor, chars.length);
+		const before = chars.slice(0, cur).join("");
+		const at = chars[cur] ?? " ";
+		const after = chars.slice(cur + 1).join("");
+		const inputRender = `${fg(theme, "accent", ">")} ${before}${bgOf(theme, "selectedBg", at)}${after}`;
+		shown.push(fit(inputRender, w));
+		return shown;
+	}
+
+	handleInput(data: string): void {
+		if (!data || isKeyRelease(data) || this.disposed) return;
+		if (matchesKey(data, "escape")) {
+			if (this.tab === "files" && this.preview) { this.preview = undefined; this.refresh(); return; }
+			if (this.tab === "sidechat" && this.sidechat.generating) { void this.sidechat.abort(); return; }
+			this.finish();
+			return;
+		}
+		if (matchesKey(data, "ctrl+c")) {
+			if (this.tab === "sidechat" && this.sidechat.generating) { void this.sidechat.abort(); return; }
+			this.finish();
+			return;
+		}
+		if (data === "\t" || matchesKey(data, "tab")) { this.cycleTab(1); return; }
+		if (data === "\x1b[Z") { this.cycleTab(-1); return; }
+		if (matchesKey(data, "ctrl+r") || data === "\x12") {
+			if (this.tab === "sidechat") void this.sidechat.refreshContext(this.deps);
+			else if (this.tab === "resume") this.refreshSessions();
+			else this.refreshFiles();
+			return;
+		}
+		if (this.tab === "files") this.handleFilesInput(data);
+		else if (this.tab === "subagents") this.handleSubagentsInput(data);
+		else if (this.tab === "resume") this.handleResumeInput(data);
+		else this.handleSidechatInput(data);
+	}
+
+	private cycleTab(dir: 1 | -1): void {
+		const idx = TABS.findIndex((t) => t.id === this.tab);
+		this.tab = TABS[(idx + dir + TABS.length) % TABS.length].id;
+		this.refresh();
+	}
+
+	private moveCursor(cursor: number, delta: number, len: number): number {
+		return Math.max(0, Math.min(len - 1, cursor + delta));
+	}
+
+	private handleFilesInput(data: string): void {
+		if (this.preview) { this.handlePreviewInput(data); return; }
+		const rows = this.visibleRows();
+		if (matchesKey(data, "up") || data === "k") this.filesCursor = this.moveCursor(this.filesCursor, -1, Math.max(1, rows.length));
+		else if (matchesKey(data, "down") || data === "j") this.filesCursor = this.moveCursor(this.filesCursor, 1, Math.max(1, rows.length));
+		else if (matchesKey(data, "right") || data === "l") {
+			const r = rows[this.filesCursor];
+			if (r?.isDir) this.expanded.add(r.rel);
+		} else if (matchesKey(data, "left") || data === "h") {
+			const r = rows[this.filesCursor];
+			if (r?.isDir && this.expanded.has(r.rel)) this.expanded.delete(r.rel);
+			else if (r) {
+				const parent = r.rel.split("/").slice(0, -1).join("/");
+				if (parent) {
+					const pi = rows.findIndex((x) => x.rel === parent);
+					if (pi >= 0) this.filesCursor = pi;
+				}
+			}
+		} else if (matchesKey(data, "enter") || data === "\r" || data === "\n") {
+			const r = rows[this.filesCursor];
+			if (r?.isDir) { this.expanded.has(r.rel) ? this.expanded.delete(r.rel) : this.expanded.add(r.rel); }
+			else if (r) this.openPreview(r.rel);
+		} else if (data === "a") {
+			const r = rows[this.filesCursor];
+			if (r) { this.appendSideInput(`@${r.rel} `); this.tab = "sidechat"; }
+		} else if (data === "m") {
+			const r = rows[this.filesCursor];
+			if (r) this.appendToEditor(`@${r.rel}`);
+		} else if (data === "r") {
+			this.refreshFiles();
+		}
+		this.refresh();
+	}
+
+	private openPreview(rel: string): void {
+		this.previewLoading = true;
+		this.refresh();
+		void loadPreview(join(this.store.cwd, rel)).then((doc) => {
+			if (this.disposed) return;
+			const lang = getLanguageFromPath(doc.path);
+			let highlighted: string[] = doc.plainLines;
+			try { highlighted = highlightCode(doc.plainLines.join("\n"), lang); } catch {}
+			if (highlighted.length !== doc.plainLines.length) highlighted = doc.plainLines;
+			this.preview = { rel, highlighted, plainLines: doc.plainLines, scroll: 0, cursorLine: 0, truncated: doc.truncated };
+			this.previewLoading = false;
+			this.refresh();
+		});
+	}
+
+	private handlePreviewInput(data: string): void {
+		const p = this.preview;
+		if (!p) return;
+		const page = Math.max(1, this.lastContentH - 2);
+		if (matchesKey(data, "up") || data === "k") p.cursorLine = this.moveCursor(p.cursorLine, -1, Math.max(1, p.plainLines.length));
+		else if (matchesKey(data, "down") || data === "j") p.cursorLine = this.moveCursor(p.cursorLine, 1, Math.max(1, p.plainLines.length));
+		else if (matchesKey(data, "pageUp") || data === "b") p.cursorLine = this.moveCursor(p.cursorLine, -page, Math.max(1, p.plainLines.length));
+		else if (matchesKey(data, "pageDown") || data === " ") p.cursorLine = this.moveCursor(p.cursorLine, page, Math.max(1, p.plainLines.length));
+		else if (data === "g" || matchesKey(data, "home")) p.cursorLine = 0;
+		else if (data === "G" || matchesKey(data, "end")) p.cursorLine = Math.max(0, p.plainLines.length - 1);
+		else if (data === "a") { this.appendSideInput(`@${p.rel}#L${p.cursorLine + 1} `); this.tab = "sidechat"; }
+		else if (data === "m") this.appendToEditor(`@${p.rel}#L${p.cursorLine + 1}`);
+		this.refresh();
+	}
+
+	private appendSideInput(text: string): void {
+		const chars = [...this.sideInput];
+		const at = Math.min(this.sideCursor, chars.length);
+		chars.splice(at, 0, ...[...text]);
+		this.sideInput = chars.join("");
+		this.sideCursor = at + [...text].length;
+	}
+
+	private handleSubagentsInput(data: string): void {
+		const len = Math.max(1, this.store.subagents.size);
+		if (matchesKey(data, "up") || data === "k") this.subCursor = this.moveCursor(this.subCursor, -1, len);
+		else if (matchesKey(data, "down") || data === "j") this.subCursor = this.moveCursor(this.subCursor, 1, len);
+		this.refresh();
+	}
+
+	private handleResumeInput(data: string): void {
+		const sessions = this.store.sessions;
+		if (matchesKey(data, "up") || data === "k") this.resumeCursor = this.moveCursor(this.resumeCursor, -1, Math.max(1, sessions.length));
+		else if (matchesKey(data, "down") || data === "j") this.resumeCursor = this.moveCursor(this.resumeCursor, 1, Math.max(1, sessions.length));
+		else if (matchesKey(data, "enter") || data === "\r" || data === "\n") {
+			const s = sessions[this.resumeCursor];
+			if (s && !s.current) { this.finish({ action: "resume", path: s.path }); return; }
+		} else if (data === "r") this.refreshSessions();
+		this.refresh();
+	}
+
+	private handleSidechatInput(data: string): void {
+		const chars = [...this.sideInput];
+		if (matchesKey(data, "enter") || data === "\r" || data === "\n") {
+			const text = this.sideInput;
+			if (text.trim() && !this.sidechat.generating) {
+				this.sideInput = "";
+				this.sideCursor = 0;
+				void this.sidechat.submit(this.deps, text);
+			}
+			this.refresh();
+			return;
+		}
+		if (data === "\x7f" || data === "\x08" || matchesKey(data, "backspace")) {
+			if (this.sideCursor > 0) { chars.splice(this.sideCursor - 1, 1); this.sideCursor--; this.sideInput = chars.join(""); }
+			this.refresh();
+			return;
+		}
+		if (matchesKey(data, "left")) { this.sideCursor = Math.max(0, this.sideCursor - 1); this.refresh(); return; }
+		if (matchesKey(data, "right")) { this.sideCursor = Math.min(chars.length, this.sideCursor + 1); this.refresh(); return; }
+		if (matchesKey(data, "home") || data === "\x01") { this.sideCursor = 0; this.refresh(); return; }
+		if (matchesKey(data, "end") || data === "\x05") { this.sideCursor = chars.length; this.refresh(); return; }
+		if (data.startsWith("\x1b")) return;
+		const clean = data.replace(/[\r\n]+/g, " ");
+		if ([...clean].every((c) => c.codePointAt(0)! >= 0x20)) {
+			const at = Math.min(this.sideCursor, chars.length);
+			chars.splice(at, 0, ...[...clean]);
+			this.sideInput = chars.join("");
+			this.sideCursor = at + [...clean].length;
+			this.refresh();
+		}
+	}
+}

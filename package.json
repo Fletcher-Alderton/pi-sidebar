@@ -1,0 +1,21 @@
+{
+	"name": "pi-sidebar",
+	"version": "0.1.0",
+	"description": "Right-hand sidebar for Pi: agent-touched file tree, live sub-agents, a read-only side-chat agent grounded in the main session, and session resume.",
+	"keywords": ["pi-package", "pi-extension", "sidebar", "tui"],
+	"license": "MIT",
+	"type": "module",
+	"pi": {
+		"extensions": ["./index.ts"]
+	},
+	"scripts": {
+		"typecheck": "tsc --noEmit"
+	},
+	"devDependencies": {
+		"@earendil-works/pi-coding-agent": "1.8.0",
+		"@earendil-works/pi-tui": "1.8.0",
+		"@types/node": "^24.0.0",
+		"typescript": "^5.9.0"
+	},
+	"files": ["index.ts", "sidebar.ts", "files.ts", "sessions.ts", "sidechat.ts", "README.md"]
+}
