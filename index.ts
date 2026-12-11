@@ -33,6 +33,16 @@ function isFocusToggleKey(data: string): boolean {
 	);
 }
 
+interface ActiveRec {
+	component?: SidebarComponent;
+	getHandle: () => OverlayHandle | undefined;
+	splitInstalled: () => boolean;
+	editor: () => unknown;
+	tui?: TUI;
+}
+let activeRec: ActiveRec | undefined;
+let inputListenerRegistered = false;
+
 export default function sidebarExtension(pi: ExtensionAPI): void {
 	const store = new SidebarStore();
 	const sidechat = new SideChatManager();
@@ -140,49 +150,48 @@ export default function sidebarExtension(pi: ExtensionAPI): void {
 			});
 			ctx.ui.setWidget("__pi_sidebar_probe", undefined);
 			capturedTui = tui;
-			tui.addInputListener((data) => {
-				if (!component?.visible) return undefined;
-				// Bare Esc while unfocused hides the sidebar (spam Esc to exit:
-				// focused Esc unfocuses in the component, next Esc lands here).
-				if (data === "\x1b") {
-					const focusedNow = splitInstalled ? component.focused : (overlayHandle?.isFocused() ?? false);
-					if (!focusedNow) {
-						if (splitInstalled) {
-							component.visible = false;
-							component.focused = false;
-						} else if (overlayHandle) {
-							overlayHandle.setHidden(true);
-							component.visible = false;
-							component.focused = false;
+			if (!inputListenerRegistered) {
+				inputListenerRegistered = true;
+				tui.addInputListener((data) => {
+					const rec = activeRec;
+					const comp = rec?.component;
+					if (!comp?.visible) return undefined;
+					const handle = rec?.getHandle();
+					const focusedNow = rec?.splitInstalled() ? comp.focused : (handle?.isFocused() ?? false);
+					if (data === "\x1b" && !focusedNow) {
+						if (rec?.splitInstalled()) {
+							comp.visible = false;
+							comp.focused = false;
+						} else if (handle) {
+							handle.setHidden(true);
+							comp.visible = false;
+							comp.focused = false;
 						}
-						component.invalidate();
+						comp.invalidate();
 						return { consume: true };
 					}
-					return undefined;
-				}
-				if (!isFocusToggleKey(data)) return undefined;
-				if (splitInstalled) {
+					if (!isFocusToggleKey(data)) return undefined;
 					try {
-						const anyTui = tui as unknown as { setFocus?: (c: unknown) => void; getFocusedComponent?: () => unknown };
-						if (component.focused) {
-							const ed = editorComponent ?? findEditorComponent(tui);
-							if (ed) { editorComponent = ed; anyTui.setFocus?.(ed); }
-							component.focused = false;
-						} else {
-							anyTui.setFocus?.(component);
-							component.focused = true;
+						const anyTui = rec?.tui as unknown as { setFocus?: (c: unknown) => void } | undefined;
+						if (rec?.splitInstalled()) {
+							if (comp.focused) {
+								const ed = rec.editor();
+								if (ed) { anyTui?.setFocus?.(ed); }
+								comp.focused = false;
+							} else {
+								anyTui?.setFocus?.(comp);
+								comp.focused = true;
+							}
+						} else if (handle) {
+							if (handle.isFocused()) handle.unfocus();
+							else handle.focus();
+							comp.focused = handle.isFocused();
 						}
 					} catch {}
-					component.invalidate();
+					comp.invalidate();
 					return { consume: true };
-				}
-				if (!overlayHandle || overlayHandle.isHidden()) return undefined;
-				if (overlayHandle.isFocused()) overlayHandle.unfocus();
-				else overlayHandle.focus();
-				component.focused = overlayHandle.isFocused();
-				component.invalidate();
-				return { consume: true };
-			});
+				});
+			}
 			return tui;
 		} catch {
 			return undefined;
@@ -290,6 +299,14 @@ export default function sidebarExtension(pi: ExtensionAPI): void {
 				fsHandle = tui.showOverlay(fsComp, { anchor: "top-left", width: "100%", maxHeight: "100%", margin: 0 });
 			};
 
+			try { editorComponent = ctx.ui.getEditorComponent(); } catch {}
+			activeRec = {
+				component,
+				getHandle: () => overlayHandle,
+				splitInstalled: () => splitInstalled,
+				editor: () => editorComponent ?? findEditorComponent(tui),
+				tui,
+			};
 			const canSplit = installSplit(tui);
 			if (canSplit) {
 				component.unfocusSidebar = () => {
