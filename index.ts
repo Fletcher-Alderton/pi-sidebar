@@ -141,7 +141,26 @@ export default function sidebarExtension(pi: ExtensionAPI): void {
 			ctx.ui.setWidget("__pi_sidebar_probe", undefined);
 			capturedTui = tui;
 			tui.addInputListener((data) => {
-				if (!component?.visible || !isFocusToggleKey(data)) return undefined;
+				if (!component?.visible) return undefined;
+				// Bare Esc while unfocused hides the sidebar (spam Esc to exit:
+				// focused Esc unfocuses in the component, next Esc lands here).
+				if (data === "\x1b") {
+					const focusedNow = splitInstalled ? component.focused : (overlayHandle?.isFocused() ?? false);
+					if (!focusedNow) {
+						if (splitInstalled) {
+							component.visible = false;
+							component.focused = false;
+						} else if (overlayHandle) {
+							overlayHandle.setHidden(true);
+							component.visible = false;
+							component.focused = false;
+						}
+						component.invalidate();
+						return { consume: true };
+					}
+					return undefined;
+				}
+				if (!isFocusToggleKey(data)) return undefined;
 				if (splitInstalled) {
 					try {
 						const anyTui = tui as unknown as { setFocus?: (c: unknown) => void; getFocusedComponent?: () => unknown };

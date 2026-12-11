@@ -6,6 +6,7 @@ import { promisify } from "node:util";
 import { join } from "node:path";
 import {
 	getLanguageFromPath,
+	getMarkdownTheme,
 	highlightCode,
 	type Theme,
 } from "@earendil-works/pi-coding-agent";
@@ -15,6 +16,7 @@ import {
 	truncateToWidth,
 	visibleWidth,
 	Image,
+	Markdown,
 	sliceByColumn,
 	wrapTextWithAnsi,
 	type Component,
@@ -77,16 +79,114 @@ interface PreviewState {
 	cursorLine: number;
 	truncated: boolean;
 	image?: Image;
+	halfblock?: string[];
+	md?: { comp: Markdown; width: number; lines: readonly string[]; plain: string[] };
+	rendered?: string[];
 	hscroll: number;
 }
 
 const IMAGE_MIME: Record<string, string> = {
 	png: "image/png", jpg: "image/jpeg", jpeg: "image/jpeg", gif: "image/gif",
 	webp: "image/webp", bmp: "image/bmp", avif: "image/avif", svg: "image/svg+xml",
+	heic: "image/heic", heif: "image/heif", heics: "image/heic-sequence", heifs: "image/heif-sequence",
 };
 function imageMime(rel: string): string | undefined {
 	const ext = rel.split(".").pop()?.toLowerCase() ?? "";
 	return IMAGE_MIME[ext];
+}
+
+function parseCsv(text: string): string[][] {
+	const rows: string[][] = [];
+	let row: string[] = [];
+	let field = "";
+	let inQuotes = false;
+	for (let i = 0; i < text.length; i++) {
+		const c = text[i];
+		if (inQuotes) {
+			if (c === '"') {
+				if (text[i + 1] === '"') { field += '"'; i++; }
+				else inQuotes = false;
+			} else field += c;
+		} else if (c === '"') inQuotes = true;
+		else if (c === ",") { row.push(field); field = ""; }
+		else if (c === "\n" || c === "\r") {
+			if (c === "\r" && text[i + 1] === "\n") i++;
+			row.push(field); field = "";
+			if (row.some((c2) => c2 !== "")) rows.push(row);
+			row = [];
+		} else field += c;
+	}
+	if (field !== "" || row.length) { row.push(field); rows.push(row); }
+	return rows;
+}
+
+function csvLines(text: string, theme: Theme): { lines: string[]; plain: string[] } {
+	return csvLinesFromRows(parseCsv(text), theme);
+}
+
+function csvLinesFromRows(allRows: string[][], theme: Theme): { lines: string[]; plain: string[] } {
+	const rows = allRows.slice(0, 500);
+	if (!rows.length) return { lines: [], plain: [] };
+	const cols = Math.max(...rows.map((r) => r.length));
+	const widths = Array.from({ length: cols }, (_, c) => Math.min(28, Math.max(3, ...rows.map((r) => (r[c] ?? "").length))));
+	const renderRow = (r: string[], header: boolean): string => {
+		const cells = widths.map((w, c) => {
+			const v = (r[c] ?? "").slice(0, w);
+			const numeric = rows.every((x) => { const t = (x[c] ?? "").trim(); return t === "" || /^-?[0-9][0-9,.]*$/.test(t); });
+			return numeric && !header ? v.padStart(w) : v.padEnd(w);
+		});
+		const joined = cells.join("  ");
+		return header ? boldOf(theme, acc(theme, joined)) : joined;
+	};
+	const lines = rows.map((r, i) => renderRow(r, i === 0));
+	return { lines, plain: lines.map((l) => l.replace(/\x1b\[[0-9;]*m/g, "")) };
+}
+
+async function loadHalfblock(absPath: string, cols: number, maxRows: number): Promise<string[]> {
+	const run = promisify(execFile);
+	const dimOut = await run("sips", ["-g", "pixelWidth", "-g", "pixelHeight", absPath], { timeout: 10000 });
+	const wM = /pixelWidth:\s*(\d+)/.exec(dimOut.stdout);
+	const hM = /pixelHeight:\s*(\d+)/.exec(dimOut.stdout);
+	const iw = wM ? Number(wM[1]) : 0;
+	const ih = hM ? Number(hM[1]) : 0;
+	if (!iw || !ih) throw new Error("no dimensions");
+	const maxPxH = Math.max(2, maxRows * 2);
+	const scale = Math.min(cols / iw, maxPxH / ih);
+	const outW = Math.max(1, Math.round(iw * scale));
+	const outH = Math.max(2, Math.round(ih * scale / 2) * 2);
+	const dir = join(tmpdir(), "pi-sidebar-img");
+	await mkdir(dir, { recursive: true });
+	const bmpPath = join(dir, `hb-${createHash("sha1").update(`${absPath}:${outW}x${outH}`).digest("hex").slice(0, 16)}.bmp`);
+	await run("sips", ["-s", "format", "bmp", "-z", String(outH), String(outW), absPath, "--out", bmpPath], { timeout: 20000 });
+	const buf = await readFile(bmpPath);
+	const dataOff = buf.readUInt32LE(10);
+	const width = buf.readInt32LE(18);
+	const rawH = buf.readInt32LE(22);
+	const bpp = buf.readUInt16LE(28);
+	if (bpp !== 24 && bpp !== 32) throw new Error(`unsupported bmp depth ${bpp}`);
+	const height = Math.abs(rawH);
+	const topDown = rawH < 0;
+	const stride = Math.floor((bpp * width + 31) / 32) * 4;
+	const px = (x: number, y: number): [number, number, number] => {
+		const sy = topDown ? y : height - 1 - y;
+		const o = dataOff + sy * stride + x * (bpp / 8);
+		return [buf[o + 2] ?? 0, buf[o + 1] ?? 0, buf[o] ?? 0]; // R,G,B from BGR(A)
+	};
+	const lines: string[] = [];
+	for (let y = 0; y + 1 < height; y += 2) {
+		let line = "";
+		for (let x = 0; x < width; x++) {
+			const t = px(x, y), b = px(x, y + 1);
+			line += `\x1b[38;2;${t[0]};${t[1]};${t[2]};48;2;${b[0]};${b[1]};${b[2]}m▀`;
+		}
+		lines.push(line + "\x1b[0m");
+	}
+	if (height % 2 === 1) {
+		let line = "";
+		for (let x = 0; x < width; x++) { const t = px(x, height - 1); line += `\x1b[38;2;${t[0]};${t[1]};${t[2]}m▀`; }
+		lines.push(line + "\x1b[0m");
+	}
+	return lines;
 }
 
 export interface SidebarOptions {
@@ -286,11 +386,23 @@ export class SidebarComponent implements Component {
 		if (this.previewLoading) return [fg(theme, "muted", "loading…")];
 		if (this.preview) {
 			const p = this.preview;
-			if (p.image) {
+			if (p.image || p.halfblock) {
 				const head = `${acc(theme, p.rel)}${fg(theme, "muted", " (image)")}`;
-				let imgLines: readonly string[] = [];
-				try { imgLines = p.image.render(w); } catch {}
-				return [head, ...imgLines.slice(0, Math.max(1, h - 1))];
+				let imgLines: readonly string[] = p.halfblock ?? [];
+				if (p.image) { try { imgLines = p.image.render(w); } catch {} }
+				const avail = Math.max(1, h - 1);
+				p.scroll = Math.max(0, Math.min(p.scroll, Math.max(0, imgLines.length - avail)));
+				return [head, ...imgLines.slice(p.scroll, p.scroll + avail)];
+			}
+			if (p.md && p.md.width !== w) {
+				try {
+					const lines = p.md.comp.render(w);
+					const plain = lines.map((l) => l.replace(/\x1b\[[0-9;]*m/g, ""));
+					p.md = { comp: p.md.comp, width: w, lines, plain };
+					p.highlighted = [...lines];
+					p.plainLines = plain;
+					p.cursorLine = Math.min(p.cursorLine, Math.max(0, lines.length - 1));
+				} catch {}
 			}
 			const findSuffix = this.findActive || this.findText ? acc(theme, ` /${this.findText}`) : "";
 			const head = `${acc(theme, p.rel)}${p.truncated ? fg(theme, "muted", " (truncated)") : ""}${findSuffix}`;
@@ -304,7 +416,7 @@ export class SidebarComponent implements Component {
 				const marker = i === p.cursorLine ? acc(theme, "›") : " ";
 				const num = fg(theme, "muted", String(i + 1).padStart(numW));
 				const rawText = p.highlighted[i] ?? p.plainLines[i] ?? "";
-				const text = p.hscroll > 0 ? sliceByColumn(rawText, p.hscroll, p.hscroll + w) : rawText;
+				const text = p.hscroll > 0 && !p.md ? sliceByColumn(rawText, p.hscroll, p.hscroll + w) : rawText;
 				const row = `${marker}${num} ${text}`;
 				out.push(i === p.cursorLine ? bgOf(theme, "selectedBg", fit(row, w)) : row);
 			}
@@ -600,7 +712,18 @@ export class SidebarComponent implements Component {
 				if (this.disposed) return;
 				const theme = this.getTheme();
 				const image = new Image(buf.toString("base64"), useMime, { fallbackColor: (t) => fg(theme, "muted", t) }, { maxWidthCells: 200, maxHeightCells: Math.max(4, this.lastContentH) });
-				this.preview = { rel, highlighted: [], plainLines: [], scroll: 0, cursorLine: 0, truncated: buf.length > 4 * 1024 * 1024, image, hscroll: 0 };
+				let nativeLines: readonly string[] = [];
+				try { nativeLines = image.render(60); } catch {}
+				const nativeOk = nativeLines.length > 0 && !nativeLines.some((l) => l.includes("[Image:"));
+				let halfblock: string[] | undefined;
+				if (!nativeOk) {
+					try {
+						const cols = Math.max(20, Math.min(64, Math.round((this.tui.terminal.columns || 120) * 0.42) - 4));
+						halfblock = await loadHalfblock(abs, cols, Math.max(6, this.lastContentH - 2));
+					} catch {}
+				}
+				if (this.disposed) return;
+				this.preview = { rel, highlighted: [], plainLines: [], scroll: 0, cursorLine: 0, truncated: buf.length > 4 * 1024 * 1024, image: nativeOk ? image : undefined, halfblock, hscroll: 0 };
 				this.previewLoading = false;
 				this.refresh();
 			})().catch(() => { this.previewLoading = false; this.refresh(); });
@@ -612,7 +735,18 @@ export class SidebarComponent implements Component {
 			let highlighted: string[] = doc.plainLines;
 			try { highlighted = highlightCode(doc.plainLines.join("\n"), lang); } catch {}
 			if (highlighted.length !== doc.plainLines.length) highlighted = doc.plainLines;
-			this.preview = { rel, highlighted, plainLines: doc.plainLines, scroll: 0, cursorLine: 0, truncated: doc.truncated, hscroll: 0 };
+			const ext = rel.split(".").pop()?.toLowerCase() ?? "";
+			if (ext === "md" || ext === "markdown" || ext === "mdx") {
+				const comp = new Markdown(doc.plainLines.join("\n"), 0, 0, getMarkdownTheme());
+				this.preview = { rel, highlighted: doc.plainLines, plainLines: doc.plainLines, scroll: 0, cursorLine: 0, truncated: doc.truncated, hscroll: 0, md: { comp, width: -1, lines: [], plain: [] } };
+			} else if (ext === "csv" || ext === "tsv") {
+				const theme2 = this.getTheme();
+				const rowsData = ext === "tsv" ? doc.plainLines.map((l) => l.split("\t")) : parseCsv(doc.plainLines.join("\n"));
+				const parsed = csvLinesFromRows(rowsData, theme2);
+				this.preview = { rel, highlighted: parsed.lines, plainLines: parsed.plain, scroll: 0, cursorLine: 0, truncated: doc.truncated, hscroll: 0, rendered: parsed.lines };
+			} else {
+				this.preview = { rel, highlighted, plainLines: doc.plainLines, scroll: 0, cursorLine: 0, truncated: doc.truncated, hscroll: 0 };
+			}
 			this.previewLoading = false;
 			this.refresh();
 		});
@@ -629,7 +763,19 @@ export class SidebarComponent implements Component {
 
 	private handlePreviewInput(data: string): void {
 		const p = this.preview;
-		if (!p || p.image) return;
+		if (!p) return;
+		if (p.image || p.halfblock) {
+			const page = Math.max(1, this.lastContentH - 2);
+			if (matchesKey(data, "up") || data === "k") p.scroll = Math.max(0, p.scroll - 1);
+			else if (matchesKey(data, "down") || data === "j") p.scroll += 1;
+			else if (matchesKey(data, "pageUp") || data === "b") p.scroll = Math.max(0, p.scroll - page);
+			else if (matchesKey(data, "pageDown") || data === " ") p.scroll += page;
+			else if (data === "g" || matchesKey(data, "home")) p.scroll = 0;
+			else if (data === "a") { this.appendSideInput(`@${p.rel} `); this.tab = "sidechat"; }
+			else if (data === "m") this.appendToEditor(`@${p.rel}`);
+			this.refresh();
+			return;
+		}
 		if (this.findActive) {
 			if (matchesKey(data, "enter") || data === "\r" || data === "\n") {
 				this.findActive = false;
