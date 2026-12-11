@@ -20,6 +20,7 @@ import {
 	type Component,
 	type KeybindingsManager,
 	type TUI,
+	type TuiMouseEvent,
 } from "@earendil-works/pi-tui";
 import { buildRows, loadPreview, type FileRow } from "./files.ts";
 import { fmtAgo, fmtSize } from "./sessions.ts";
@@ -97,6 +98,7 @@ export interface SidebarOptions {
 	keybindings?: KeybindingsManager;
 	onHide?: () => void;
 	onResume?: (path: string) => void;
+	isFocused?: () => boolean;
 	store: SidebarStore;
 	sidechat: SideChatManager;
 	sidechatDeps: SideChatDeps;
@@ -111,6 +113,7 @@ export class SidebarComponent implements Component {
 	private readonly keybindings: KeybindingsManager | undefined;
 	onHide: (() => void) | undefined;
 	onResume: ((path: string) => void) | undefined;
+	private isFocusedFn: (() => boolean) | undefined;
 	unfocusSidebar: (() => void) | undefined;
 	private readonly store: SidebarStore;
 	private readonly sidechat: SideChatManager;
@@ -145,6 +148,7 @@ export class SidebarComponent implements Component {
 		this.keybindings = opts.keybindings;
 		this.onHide = opts.onHide;
 		this.onResume = opts.onResume;
+		this.isFocusedFn = opts.isFocused;
 		this.store = opts.store;
 		this.sidechat = opts.sidechat;
 		this.deps = opts.sidechatDeps;
@@ -183,12 +187,13 @@ export class SidebarComponent implements Component {
 		this.refresh();
 	}
 
-	setContext(opts: { getTheme: () => Theme; sidechatDeps: SideChatDeps; appendToEditor: (text: string) => void; refreshFiles: () => void; refreshSessions: () => void }): void {
+	setContext(opts: { getTheme: () => Theme; sidechatDeps: SideChatDeps; appendToEditor: (text: string) => void; refreshFiles: () => void; refreshSessions: () => void; isFocused?: () => boolean }): void {
 		(this as unknown as { getTheme: () => Theme }).getTheme = opts.getTheme;
 		(this as unknown as { deps: SideChatDeps }).deps = opts.sidechatDeps;
 		(this as unknown as { appendToEditor: (t: string) => void }).appendToEditor = opts.appendToEditor;
 		(this as unknown as { refreshFiles: () => void }).refreshFiles = opts.refreshFiles;
 		(this as unknown as { refreshSessions: () => void }).refreshSessions = opts.refreshSessions;
+		if (opts.isFocused) this.isFocusedFn = opts.isFocused;
 	}
 
 
@@ -220,9 +225,13 @@ export class SidebarComponent implements Component {
 		return rows.slice(0, totalH);
 	}
 
+	private effectiveFocused(): boolean {
+		try { return this.isFocusedFn ? this.isFocusedFn() : this.focused; } catch { return this.focused; }
+	}
+
 	private hintLine(theme: Theme): string {
 		const k = (s: string) => acc(theme, s);
-		if (!this.focused) return `${k("alt+\\")} sidebar focus · ${k("/sidebar")} toggle`;
+		if (!this.effectiveFocused()) return `${k("ctrl+`")} sidebar focus · ${k("/sidebar")} toggle`;
 		if (this.tab === "files") {
 			return this.preview
 				? (this.findActive ? `${k("enter")} find · ${k("esc")} done` : `${k("↑↓")} line · ${k("←→")} scroll · ${k("/")} find · ${k("a")} side · ${k("esc")} back`)
@@ -442,6 +451,71 @@ export class SidebarComponent implements Component {
 		else if (this.tab === "subagents") this.handleSubagentsInput(data);
 		else if (this.tab === "resume") this.handleResumeInput(data);
 		else this.handleSidechatInput(data);
+	}
+
+	handleMouse(event: TuiMouseEvent) {
+		if (!this.visible || this.disposed) return undefined;
+		if (event.type === "wheel") {
+			const d = event.wheelDelta ?? 0;
+			if (!d) return undefined;
+			const step = d > 0 ? 3 : -3;
+			if (this.tab === "files") {
+				if (this.preview) {
+					const p = this.preview;
+					if (!p.image) p.cursorLine = this.moveCursor(p.cursorLine, step, Math.max(1, p.plainLines.length));
+				} else {
+					this.filesCursor = this.moveCursor(this.filesCursor, step, Math.max(1, this.visibleRows().length));
+				}
+			} else if (this.tab === "subagents") {
+				this.subCursor = this.moveCursor(this.subCursor, step, Math.max(1, this.store.subagents.size));
+			} else if (this.tab === "resume") {
+				this.resumeCursor = this.moveCursor(this.resumeCursor, step, Math.max(1, this.store.sessions.length));
+			}
+			this.refresh();
+			return { handled: true, render: true };
+		}
+		if ((event.type !== "click" && event.type !== "press") || event.button !== "left") return undefined;
+		this.focused = true;
+		if (event.y === 1) {
+			const running = [...this.store.subagents.values()].filter((x) => x.status === "running").length;
+			let x = 2;
+			for (const t of TABS) {
+				const label = t.id === "subagents" && running > 0 ? `Sub-agents (${running})` : t.label;
+				const w = visibleWidth(label);
+				if (event.x >= x && event.x < x + w) this.tab = t.id;
+				x += w + 3;
+			}
+			this.refresh();
+			return { focus: true, handled: true, render: true };
+		}
+		const cy = event.y - 2;
+		if (cy >= 0) {
+			if (this.tab === "files") {
+				if (this.preview) {
+					const p = this.preview;
+					if (!p.image) p.cursorLine = Math.max(0, Math.min(p.plainLines.length - 1, p.scroll + cy));
+				} else {
+					const rows = this.visibleRows();
+					const idx = this.filesScroll + cy;
+					if (idx >= 0 && idx < rows.length) {
+						this.filesCursor = idx;
+						if ((event.clickCount ?? 1) >= 2) {
+							const r = rows[idx];
+							if (r?.isDir) { this.expanded.has(r.rel) ? this.expanded.delete(r.rel) : this.expanded.add(r.rel); }
+							else if (r) this.openPreview(r.rel);
+						}
+					}
+				}
+			} else if (this.tab === "subagents") {
+				this.subCursor = Math.max(0, Math.min(this.store.subagents.size - 1, cy));
+			} else if (this.tab === "resume") {
+				const start = this.resumeCursor >= this.lastContentH ? this.resumeCursor - this.lastContentH + 1 : 0;
+				const idx = start + cy;
+				if (idx >= 0 && idx < this.store.sessions.length) this.resumeCursor = idx;
+			}
+		}
+		this.refresh();
+		return { focus: true, handled: true, render: true };
 	}
 
 	private cycleTab(dir: 1 | -1): void {

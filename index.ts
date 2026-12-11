@@ -19,8 +19,18 @@ function appendToChatInput(ctx: ExtensionContext, reference: string): void {
 }
 
 function isFocusToggleKey(data: string): boolean {
-	// alt+backslash (xterm), ctrl+` (US 0x1f / kitty CSI-u forms)
-	return data === "\x1b\\" || data === "\x1f" || data === "\x1b[27;5;96~" || data === "\x1b[96;5u" || data === "\x1b[96;5~";
+	// ctrl+` and cmd+` (grave toggling, the standard pane-switch chords),
+	// in raw, CSI-u, and CSI 27;mod;code forms. alt+backslash kept as fallback.
+	return (
+		data === "\x1f" ||
+		data === "\x1b[27;5;96~" ||
+		data === "\x1b[96;5u" ||
+		data === "\x1b[96;5~" ||
+		data === "\x1b[27;9;96~" ||
+		data === "\x1b[96;9u" ||
+		data === "\x1b[96;9~" ||
+		data === "\x1b\\"
+	);
 }
 
 export default function sidebarExtension(pi: ExtensionAPI): void {
@@ -142,6 +152,7 @@ export default function sidebarExtension(pi: ExtensionAPI): void {
 				getBranch: () => { try { return ctx.sessionManager?.getBranch?.() ?? []; } catch { return []; } },
 			};
 			const fresh = {
+				isFocused: () => overlayHandle?.isFocused() ?? false,
 				getTheme: () => ctx.ui.theme,
 				sidechatDeps: deps,
 				appendToEditor: (text: string) => appendToChatInput(ctx, text),
