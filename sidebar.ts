@@ -1,4 +1,8 @@
-import { readFile } from "node:fs/promises";
+import { execFile } from "node:child_process";
+import { createHash } from "node:crypto";
+import { mkdir, readFile } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { promisify } from "node:util";
 import { join } from "node:path";
 import {
 	getLanguageFromPath,
@@ -34,6 +38,12 @@ const TABS: { id: SidebarTab; label: string }[] = [
 
 function fg(theme: Theme, token: string, text: string): string {
 	try { return (theme as unknown as { fg: (c: string, t: string) => string }).fg(token, text); } catch { return text; }
+}
+const ACCENT_BLUE = "#3b82f6";
+function acc(_theme: Theme, text: string): string {
+	const hex = ACCENT_BLUE.replace("#", "");
+	const r = parseInt(hex.slice(0, 2), 16), g = parseInt(hex.slice(2, 4), 16), b = parseInt(hex.slice(4, 6), 16);
+	return `\x1b[38;2;${r};${g};${b}m${text}\x1b[39m`;
 }
 function boldOf(theme: Theme, text: string): string {
 	try { return theme.bold(text); } catch { return text; }
@@ -84,8 +94,9 @@ function imageMime(rel: string): string | undefined {
 export interface SidebarOptions {
 	tui: TUI;
 	getTheme: () => Theme;
-	keybindings: KeybindingsManager;
-	done: (result: SidebarResult) => void;
+	keybindings?: KeybindingsManager;
+	onHide?: () => void;
+	onResume?: (path: string) => void;
 	store: SidebarStore;
 	sidechat: SideChatManager;
 	sidechatDeps: SideChatDeps;
@@ -97,8 +108,10 @@ export interface SidebarOptions {
 export class SidebarComponent implements Component {
 	private readonly tui: TUI;
 	private readonly getTheme: () => Theme;
-	private readonly keybindings: KeybindingsManager;
-	private readonly doneFn: (result: SidebarResult) => void;
+	private readonly keybindings: KeybindingsManager | undefined;
+	onHide: (() => void) | undefined;
+	onResume: ((path: string) => void) | undefined;
+	unfocusSidebar: (() => void) | undefined;
 	private readonly store: SidebarStore;
 	private readonly sidechat: SideChatManager;
 	private readonly deps: SideChatDeps;
@@ -106,6 +119,8 @@ export class SidebarComponent implements Component {
 	private readonly refreshFiles: () => void;
 	private readonly refreshSessions: () => void;
 	private tab: SidebarTab = "files";
+	visible = false;
+	focused = false;
 	private disposed = false;
 	private unsubscribe: (() => void) | undefined;
 	private timer: ReturnType<typeof setInterval> | undefined;
@@ -128,7 +143,8 @@ export class SidebarComponent implements Component {
 		this.tui = opts.tui;
 		this.getTheme = opts.getTheme;
 		this.keybindings = opts.keybindings;
-		this.doneFn = opts.done;
+		this.onHide = opts.onHide;
+		this.onResume = opts.onResume;
 		this.store = opts.store;
 		this.sidechat = opts.sidechat;
 		this.deps = opts.sidechatDeps;
@@ -145,19 +161,38 @@ export class SidebarComponent implements Component {
 
 	invalidate(): void { this.refresh(); }
 
-	private refresh(): void {
-		if (this.disposed) return;
-		try { this.tui.requestRender(); } catch {}
-	}
-
-	private finish(result?: SidebarResult): void {
+	dispose(): void {
 		if (this.disposed) return;
 		this.disposed = true;
 		if (this.timer) clearInterval(this.timer);
 		this.unsubscribe?.();
 		this.sidechat.setListener(undefined);
-		this.doneFn(result);
 	}
+
+	private refresh(): void {
+		if (this.disposed) return;
+		try { this.tui.requestRender(); } catch {}
+	}
+
+	private finish(): void {
+		// Split mode: closing the sidebar just hides it; the component instance
+		// (and side-chat session) lives on for the next toggle.
+		this.visible = false;
+		this.focused = false;
+		try { this.onHide?.(); } catch {}
+		this.refresh();
+	}
+
+	setContext(opts: { getTheme: () => Theme; sidechatDeps: SideChatDeps; appendToEditor: (text: string) => void; refreshFiles: () => void; refreshSessions: () => void }): void {
+		(this as unknown as { getTheme: () => Theme }).getTheme = opts.getTheme;
+		(this as unknown as { deps: SideChatDeps }).deps = opts.sidechatDeps;
+		(this as unknown as { appendToEditor: (t: string) => void }).appendToEditor = opts.appendToEditor;
+		(this as unknown as { refreshFiles: () => void }).refreshFiles = opts.refreshFiles;
+		(this as unknown as { refreshSessions: () => void }).refreshSessions = opts.refreshSessions;
+	}
+
+
+
 
 	render(width: number): string[] {
 		const theme = this.getTheme();
@@ -166,11 +201,11 @@ export class SidebarComponent implements Component {
 		const contentW = Math.max(8, innerW - 2);
 		const contentH = Math.max(4, totalH - 4);
 		this.lastContentH = contentH;
-		const bc = (t: string) => fg(theme, "accent", t);
+		const bc = (t: string) => acc(theme, t);
 		const running = [...this.store.subagents.values()].filter((s) => s.status === "running").length;
 		const tabLabels = TABS.map((t) => {
 			const label = t.id === "subagents" && running > 0 ? `Sub-agents (${running})` : t.label;
-			return t.id === this.tab ? boldOf(theme, fg(theme, "accent", label)) : fg(theme, "muted", label);
+			return t.id === this.tab ? boldOf(theme, acc(theme, label)) : fg(theme, "muted", label);
 		});
 		const tabsLine = tabLabels.join(fg(theme, "muted", " · "));
 		const top = fit(`${bc("╭─ ")}Sidebar ${bc("─".repeat(Math.max(0, innerW - 10)))}${bc("╮")}`, width);
@@ -186,7 +221,8 @@ export class SidebarComponent implements Component {
 	}
 
 	private hintLine(theme: Theme): string {
-		const k = (s: string) => fg(theme, "accent", s);
+		const k = (s: string) => acc(theme, s);
+		if (!this.focused) return `${k("alt+\\")} sidebar focus · ${k("/sidebar")} toggle`;
 		if (this.tab === "files") {
 			return this.preview
 				? (this.findActive ? `${k("enter")} find · ${k("esc")} done` : `${k("↑↓")} line · ${k("←→")} scroll · ${k("/")} find · ${k("a")} side · ${k("esc")} back`)
@@ -229,13 +265,13 @@ export class SidebarComponent implements Component {
 		if (this.preview) {
 			const p = this.preview;
 			if (p.image) {
-				const head = `${fg(theme, "accent", p.rel)}${fg(theme, "muted", " (image)")}`;
+				const head = `${acc(theme, p.rel)}${fg(theme, "muted", " (image)")}`;
 				let imgLines: readonly string[] = [];
 				try { imgLines = p.image.render(w); } catch {}
 				return [head, ...imgLines.slice(0, Math.max(1, h - 1))];
 			}
-			const findSuffix = this.findActive || this.findText ? fg(theme, "accent", ` /${this.findText}`) : "";
-			const head = `${fg(theme, "accent", p.rel)}${p.truncated ? fg(theme, "muted", " (truncated)") : ""}${findSuffix}`;
+			const findSuffix = this.findActive || this.findText ? acc(theme, ` /${this.findText}`) : "";
+			const head = `${acc(theme, p.rel)}${p.truncated ? fg(theme, "muted", " (truncated)") : ""}${findSuffix}`;
 			const linesAvailable = Math.max(1, h - 1);
 			p.scroll = Math.min(p.scroll, Math.max(0, p.plainLines.length - linesAvailable));
 			if (p.cursorLine < p.scroll) p.scroll = p.cursorLine;
@@ -243,7 +279,7 @@ export class SidebarComponent implements Component {
 			const out = [head];
 			const numW = String(p.plainLines.length).length;
 			for (let i = p.scroll; i < Math.min(p.plainLines.length, p.scroll + linesAvailable); i++) {
-				const marker = i === p.cursorLine ? fg(theme, "accent", "›") : " ";
+				const marker = i === p.cursorLine ? acc(theme, "›") : " ";
 				const num = fg(theme, "muted", String(i + 1).padStart(numW));
 				const rawText = p.highlighted[i] ?? p.plainLines[i] ?? "";
 				const text = p.hscroll > 0 ? sliceByColumn(rawText, p.hscroll, p.hscroll + w) : rawText;
@@ -261,7 +297,7 @@ export class SidebarComponent implements Component {
 		const gitMark = (code: string | undefined): string => {
 			if (!code) return "";
 			if (code.includes("D")) return fg(theme, "error", " D");
-			if (code.includes("R")) return fg(theme, "accent", " R");
+			if (code.includes("R")) return acc(theme, " R");
 			if (code.includes("A")) return fg(theme, "success", " A");
 			if (code.includes("M")) return fg(theme, "warning", " M");
 			if (code.includes("?")) return fg(theme, "muted", " ?");
@@ -273,9 +309,9 @@ export class SidebarComponent implements Component {
 			const indent = "  ".repeat(r.depth);
 			const exp = r.isDir ? (this.expanded.has(r.rel) ? "▾ " : "▸ ") : "  ";
 			const touched = this.store.touched.get(r.rel);
-			const touchTag = touched === "edited" ? fg(theme, "warning", " edited") : touched === "read" ? fg(theme, "accent", " read") : "";
+			const touchTag = touched === "edited" ? fg(theme, "warning", " edited") : touched === "read" ? acc(theme, " read") : "";
 			const git = gitMark(this.store.git.get(r.rel) ?? (r.isDir ? undefined : undefined));
-			const name = r.isDir ? boldOf(theme, fg(theme, "accent", r.name)) : r.name;
+			const name = r.isDir ? boldOf(theme, acc(theme, r.name)) : r.name;
 			const row = `${indent}${exp}${name}${git}${touchTag}`;
 			out.push(i === this.filesCursor ? bgOf(theme, "selectedBg", fit(row, w)) : row);
 		}
@@ -293,7 +329,7 @@ export class SidebarComponent implements Component {
 		}
 		this.subCursor = Math.min(this.subCursor, list.length - 1);
 		const statusGlyph = (status: string): string => {
-			if (status === "running") return fg(theme, "accent", "●");
+			if (status === "running") return acc(theme, "●");
 			if (status === "succeeded") return fg(theme, "success", "✓");
 			if (status === "failed") return fg(theme, "error", "✗");
 			return fg(theme, "muted", "■");
@@ -328,7 +364,7 @@ export class SidebarComponent implements Component {
 		if (this.resumeCursor >= this.filesScrollResume(h)) scrollStart = this.resumeCursor - h + 1;
 		for (let i = scrollStart; i < Math.min(sessions.length, scrollStart + h); i++) {
 			const s = sessions[i];
-			const dot = s.current ? fg(theme, "accent", "●") : fg(theme, "muted", "○");
+			const dot = s.current ? acc(theme, "●") : fg(theme, "muted", "○");
 			const meta = fg(theme, "muted", ` · ${fmtAgo(s.mtime)} · ${s.messages} msgs · ${fmtSize(s.size)}`);
 			const row = `${dot} ${s.name}${meta}`;
 			out.push(i === this.resumeCursor ? bgOf(theme, "selectedBg", fit(row, w)) : row);
@@ -339,7 +375,7 @@ export class SidebarComponent implements Component {
 	private filesScrollResume(contentH: number): number { return contentH; }
 
 	private renderSidechat(theme: Theme, w: number, h: number): string[] {
-		const header = `${fg(theme, "accent", "side")}${fg(theme, "muted", ` · ${this.sidechat.modelLabel || this.deps.model ? `${this.deps.model?.provider ?? ""}/${this.deps.model?.id ?? ""}` : "model"} · ctx ${this.sidechat.contextMessages} msgs`)}${this.sidechat.generating ? fg(theme, "accent", " · running…") : ""}`;
+		const header = `${acc(theme, "side")}${fg(theme, "muted", ` · ${this.sidechat.modelLabel || this.deps.model ? `${this.deps.model?.provider ?? ""}/${this.deps.model?.id ?? ""}` : "model"} · ctx ${this.sidechat.contextMessages} msgs`)}${this.sidechat.generating ? acc(theme, " · running…") : ""}`;
 		const bodyH = Math.max(1, h - 2);
 		const rendered: string[] = [];
 		for (const line of this.sidechat.lines) {
@@ -347,7 +383,7 @@ export class SidebarComponent implements Component {
 			const wrapped = wrapPlain(line.text, Math.max(8, w - prefix.length));
 			wrapped.forEach((wl, wi) => {
 				const p = wi === 0 ? prefix : " ".repeat(prefix.length);
-				const colored = line.role === "you" ? fg(theme, "accent", p) + wl : line.role === "sys" ? fg(theme, "muted", p + wl) : p + wl;
+				const colored = line.role === "you" ? acc(theme, p) + wl : line.role === "sys" ? fg(theme, "muted", p + wl) : p + wl;
 				rendered.push(colored);
 			});
 		}
@@ -367,7 +403,7 @@ export class SidebarComponent implements Component {
 		const before = chars.slice(0, cur).join("");
 		const at = chars[cur] ?? " ";
 		const after = chars.slice(cur + 1).join("");
-		const inputRender = `${fg(theme, "accent", ">")} ${before}${bgOf(theme, "selectedBg", at)}${after}`;
+		const inputRender = `${acc(theme, ">")} ${before}${bgOf(theme, "selectedBg", at)}${after}`;
 		shown.push(fit(inputRender, w));
 		return shown;
 	}
@@ -378,12 +414,16 @@ export class SidebarComponent implements Component {
 			if (this.tab === "files" && this.findActive) { this.findActive = false; this.refresh(); return; }
 			if (this.tab === "files" && this.preview) { this.preview = undefined; this.refresh(); return; }
 			if (this.tab === "sidechat" && this.sidechat.generating) { void this.sidechat.abort(); return; }
-			this.finish();
+			this.focused = false;
+			try { this.unfocusSidebar?.(); } catch {}
+			this.refresh();
 			return;
 		}
 		if (matchesKey(data, "ctrl+c")) {
 			if (this.tab === "sidechat" && this.sidechat.generating) { void this.sidechat.abort(); return; }
-			this.finish();
+			this.focused = false;
+			try { this.unfocusSidebar?.(); } catch {}
+			this.refresh();
 			return;
 		}
 		if (data === "\x1b[Z" || data === "\x1b[27;2;9~" || matchesKey(data, "shift+tab")) { this.cycleTab(-1); return; }
@@ -453,14 +493,30 @@ export class SidebarComponent implements Component {
 		this.previewLoading = true;
 		this.refresh();
 		if (mime) {
-			void readFile(join(this.store.cwd, rel)).then((buf) => {
+			void (async () => {
+				const abs = join(this.store.cwd, rel);
+				let buf = await readFile(abs);
+				let useMime = mime;
+				if (mime !== "image/png") {
+					// Kitty terminals accept PNG only; many terminals need a
+					// transcode for webp/jpeg. macOS sips is always available here.
+					try {
+						const dir = join(tmpdir(), "pi-sidebar-img");
+						await mkdir(dir, { recursive: true });
+						const key = createHash("sha1").update(`${abs}:${buf.length}`).digest("hex").slice(0, 16);
+						const out = join(dir, `${key}.png`);
+						await promisify(execFile)("sips", ["-s", "format", "png", abs, "--out", out], { timeout: 15000 });
+						buf = await readFile(out);
+						useMime = "image/png";
+					} catch {}
+				}
 				if (this.disposed) return;
 				const theme = this.getTheme();
-				const image = new Image(buf.toString("base64"), mime, { fallbackColor: (t) => fg(theme, "muted", t) }, { maxWidthCells: 200, maxHeightCells: Math.max(4, this.lastContentH) });
+				const image = new Image(buf.toString("base64"), useMime, { fallbackColor: (t) => fg(theme, "muted", t) }, { maxWidthCells: 200, maxHeightCells: Math.max(4, this.lastContentH) });
 				this.preview = { rel, highlighted: [], plainLines: [], scroll: 0, cursorLine: 0, truncated: buf.length > 4 * 1024 * 1024, image, hscroll: 0 };
 				this.previewLoading = false;
 				this.refresh();
-			}).catch(() => { this.previewLoading = false; this.refresh(); });
+			})().catch(() => { this.previewLoading = false; this.refresh(); });
 			return;
 		}
 		void loadPreview(join(this.store.cwd, rel)).then((doc) => {
@@ -537,7 +593,7 @@ export class SidebarComponent implements Component {
 		else if (matchesKey(data, "down") || data === "j") this.resumeCursor = this.moveCursor(this.resumeCursor, 1, Math.max(1, sessions.length));
 		else if (matchesKey(data, "enter") || data === "\r" || data === "\n") {
 			const s = sessions[this.resumeCursor];
-			if (s && !s.current) { this.finish({ action: "resume", path: s.path }); return; }
+			if (s && !s.current) { this.finish(); this.onResume?.(s.path); return; }
 		} else if (data === "r") this.refreshSessions();
 		this.refresh();
 	}

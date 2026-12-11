@@ -1,10 +1,11 @@
 import { execFile } from "node:child_process";
 import { promisify } from "node:util";
 import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-agent";
+import type { OverlayHandle, TUI } from "@earendil-works/pi-tui";
 import { gitStatus, listProjectFiles } from "./files.ts";
 import { listSessions } from "./sessions.ts";
 import { SideChatManager, type SideChatDeps } from "./sidechat.ts";
-import { SidebarComponent, type SidebarResult } from "./sidebar.ts";
+import { SidebarComponent } from "./sidebar.ts";
 import { SidebarStore, type SubagentSnapshot } from "./store.ts";
 
 const execFileAsync = promisify(execFile);
@@ -17,11 +18,19 @@ function appendToChatInput(ctx: ExtensionContext, reference: string): void {
 	} catch {}
 }
 
+function isFocusToggleKey(data: string): boolean {
+	// alt+backslash (xterm), ctrl+` (US 0x1f / kitty CSI-u forms)
+	return data === "\x1b\\" || data === "\x1f" || data === "\x1b[27;5;96~" || data === "\x1b[96;5u" || data === "\x1b[96;5~";
+}
+
 export default function sidebarExtension(pi: ExtensionAPI): void {
 	const store = new SidebarStore();
 	const sidechat = new SideChatManager();
 	let gitTimer: ReturnType<typeof setTimeout> | undefined;
 	let gitRunning = false;
+	let component: SidebarComponent | undefined;
+	let capturedTui: TUI | undefined;
+	let overlayHandle: OverlayHandle | undefined;
 
 	const refreshGit = async () => {
 		if (gitRunning) return;
@@ -51,6 +60,33 @@ export default function sidebarExtension(pi: ExtensionAPI): void {
 			store.sessionsLoaded = true;
 		}
 		store.notify();
+	};
+
+	const captureTui = async (ctx: ExtensionContext): Promise<TUI | undefined> => {
+		if (capturedTui) return capturedTui;
+		try {
+			const tui = await new Promise<TUI>((resolvePromise) => {
+				ctx.ui.setWidget("__pi_sidebar_probe", (t) => {
+					resolvePromise(t as unknown as TUI);
+					return { render: () => [], invalidate: () => {} };
+				});
+				try { (ctx.ui as unknown as { requestRender?: () => void }).requestRender?.(); } catch {}
+			});
+			ctx.ui.setWidget("__pi_sidebar_probe", undefined);
+			capturedTui = tui;
+			tui.addInputListener((data) => {
+				if (!component?.visible || !overlayHandle || overlayHandle.isHidden()) return undefined;
+				if (!isFocusToggleKey(data)) return undefined;
+				if (overlayHandle.isFocused()) overlayHandle.unfocus();
+				else overlayHandle.focus();
+				component.focused = overlayHandle.isFocused();
+				component.invalidate();
+				return { consume: true };
+			});
+			return tui;
+		} catch {
+			return undefined;
+		}
 	};
 
 	pi.events.on("subagent:changed", (data: unknown) => {
@@ -89,51 +125,64 @@ export default function sidebarExtension(pi: ExtensionAPI): void {
 		scheduleGit();
 	});
 
+
 	pi.registerCommand("sidebar", {
-		description: "Open the sidebar (Files, Sub-agents, Side chat, Resume)",
+		description: "Toggle the sidebar (Files, Sub-agents, Side chat, Resume). alt+\\ switches focus between sidebar and main editor.",
 		handler: async (_args, ctx) => {
 			if (!ctx.hasUI) return;
 			store.cwd = ctx.cwd;
 			store.currentSessionFile = ctx.sessionManager?.getSessionFile?.();
 			try { pi.events.emit("subagent:request-state", {}); } catch {}
-			let columns = process.stdout.columns ?? 120;
+			const tui = await captureTui(ctx);
+			if (!tui) return;
 			const deps: SideChatDeps = {
 				cwd: ctx.cwd,
 				model: ctx.model,
 				modelRegistry: ctx.modelRegistry,
 				getBranch: () => { try { return ctx.sessionManager?.getBranch?.() ?? []; } catch { return []; } },
 			};
-			for (;;) {
-				const result = await ctx.ui.custom<SidebarResult>(
-					(tui, _theme, keybindings, done) => {
-						columns = tui.terminal.columns;
-						return new SidebarComponent({
-							tui,
-							getTheme: () => ctx.ui.theme,
-							keybindings,
-							done,
-							store,
-							sidechat,
-							sidechatDeps: deps,
-							appendToEditor: (text) => appendToChatInput(ctx, text),
-							refreshFiles: () => { scheduleGit(); },
-							refreshSessions: () => { void refreshSessionsList(store.currentSessionFile); },
-						});
-					},
-					{
-						overlay: true,
-						overlayOptions: () => {
-							if (columns < 100) return { anchor: "top-left" as const, width: "100%", maxHeight: "100%" };
-							const width = Math.max(42, Math.min(76, Math.round(columns * 0.42)));
-							return { anchor: "top-right" as const, width, maxHeight: "100%", margin: 0 };
-						},
-					},
-				);
-				if (result?.action === "resume") {
-					try { await ctx.switchSession(result.path); } catch {}
-				}
-				break;
+			const fresh = {
+				getTheme: () => ctx.ui.theme,
+				sidechatDeps: deps,
+				appendToEditor: (text: string) => appendToChatInput(ctx, text),
+				refreshFiles: () => { scheduleGit(); },
+				refreshSessions: () => { void refreshSessionsList(store.currentSessionFile); },
+			};
+			if (!component) {
+				component = new SidebarComponent({
+					tui, store, sidechat, ...fresh,
+					onResume: (path) => { void ctx.switchSession(path).catch(() => {}); },
+				});
+				component.onHide = () => { overlayHandle?.setHidden(true); };
+				component.unfocusSidebar = () => { overlayHandle?.unfocus(); };
+			} else {
+				component.setContext(fresh);
+				component.onResume = (path) => { void ctx.switchSession(path).catch(() => {}); };
 			}
+			if (overlayHandle && !overlayHandle.isHidden()) {
+				overlayHandle.setHidden(true);
+				component.visible = false;
+				component.focused = false;
+				return;
+			}
+			if (!overlayHandle) {
+				overlayHandle = tui.showOverlay(component, {
+					anchor: "top-right",
+					width: "42%",
+					minWidth: 42,
+					maxHeight: "100%",
+					margin: 0,
+					nonCapturing: true,
+					visible: (w) => w >= 100,
+				});
+			} else {
+				overlayHandle.setHidden(false);
+			}
+			component.visible = true;
+			component.focused = false;
+			scheduleGit();
+			void refreshSessionsList(store.currentSessionFile);
+			try { tui.requestRender(); } catch {}
 		},
 	});
 }
