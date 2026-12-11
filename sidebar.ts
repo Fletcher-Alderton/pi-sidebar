@@ -792,7 +792,7 @@ export class SidebarComponent implements Component {
 		let halfblock: string[] | undefined;
 		if (!nativeOk) {
 			try {
-				const cols = Math.max(20, Math.min(64, Math.round((this.tui.terminal.columns || 120) * 0.42) - 4));
+				const cols = Math.max(20, Math.min(160, Math.round((this.tui.terminal.columns || 120) * 0.42) - 4));
 				halfblock = await loadHalfblock(absForHalfblock, cols, Math.max(6, this.lastContentH - 2));
 			} catch {}
 		}
@@ -878,8 +878,16 @@ export class SidebarComponent implements Component {
 				this.preview = { rel, highlighted: doc.plainLines, plainLines: doc.plainLines, scroll: 0, cursorLine: 0, truncated: doc.truncated, hscroll: 0, md: { comp, width: -1, lines: [], plain: [] } };
 			} else if (ext === "csv" || ext === "tsv") {
 				const rowsData = ext === "tsv" ? doc.plainLines.map((l) => l.split("\t")) : parseCsv(doc.plainLines.join("\n"));
-				const comp = new Markdown(toMarkdownTable(rowsData), 0, 0, getMarkdownTheme());
-				this.preview = { rel, highlighted: doc.plainLines, plainLines: doc.plainLines, scroll: 0, cursorLine: 0, truncated: doc.truncated, hscroll: 0, md: { comp, width: -1, lines: [], plain: [] } };
+				const ncols = Math.max(0, ...rowsData.map((r) => r.length));
+				if (ncols <= 6) {
+					const comp = new Markdown(toMarkdownTable(rowsData), 0, 0, getMarkdownTheme());
+					this.preview = { rel, highlighted: doc.plainLines, plainLines: doc.plainLines, scroll: 0, cursorLine: 0, truncated: doc.truncated, hscroll: 0, md: { comp, width: -1, lines: [], plain: [] } };
+				} else {
+					// Wide tables crush under Markdown layout; aligned columns
+					// with horizontal scrolling (arrows) stay readable.
+					const parsed = csvLinesFromRows(rowsData, this.getTheme());
+					this.preview = { rel, highlighted: parsed.lines, plainLines: parsed.plain, scroll: 0, cursorLine: 0, truncated: doc.truncated, hscroll: 0, rendered: parsed.lines };
+				}
 			} else {
 				this.preview = { rel, highlighted, plainLines: doc.plainLines, scroll: 0, cursorLine: 0, truncated: doc.truncated, hscroll: 0 };
 			}
